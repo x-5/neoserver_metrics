@@ -1,0 +1,20 @@
+# ==============================================================================
+# NeoServer Startup Script Templates
+# Paste into: NeoServer App -> Edit Server -> Startup Script
+#
+# CRITICAL RULES FROM OFFICIAL MANUAL:
+#   1. Startup Script runs BEFORE NeoServer checks for `neoserver_metrics`.
+#   2. NEVER call `exit` in Startup Script!
+#   3. NEVER print text to stdout in Startup Script (or JSON parsing breaks).
+# ==============================================================================
+
+# --- Option A: User-local PATH extension (recommended for non-root installs) ---
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) PATH="$HOME/.local/bin:$PATH"; export PATH ;;
+esac
+
+# --- Option B: Pure Shell Function mode (no executable needed in PATH) ---
+# neoserver_metrics() {
+#   cat "$HOME/.local/share/neoserver-metrics/latest.json"
+# }

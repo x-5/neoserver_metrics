@@ -1,0 +1,19 @@
+[Unit]
+Description=NeoServer Custom Metrics Background Collector
+Documentation=https://www.makerneo.com/en/manual/neoserver/custom-metrics.html
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=__RUN_USER__
+ExecStart=__COLLECTOR_CMD__
+Nice=10
+IOSchedulingClass=best-effort
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__CACHE_DIR__ __STATE_DIR__
+StandardOutput=null
+StandardError=journal
+TimeoutStartSec=25s

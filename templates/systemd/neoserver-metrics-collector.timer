@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic NeoServer Custom Metrics Collection Timer
+
+[Timer]
+OnBootSec=5s
+OnUnitActiveSec=__INTERVAL_SEC__s
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

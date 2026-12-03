@@ -1,0 +1,23 @@
+[Unit]
+Description=NeoServer Custom Metrics Gateway HTTP Push Receiver
+Documentation=https://www.makerneo.com/en/manual/neoserver/custom-metrics.html
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__RUN_USER__
+EnvironmentFile=-__ENV_FILE__
+ExecStart=/usr/bin/env python3 __PUSH_SERVER_PY__ --host __BIND_HOST__ --port __BIND_PORT__ --cache-dir __CACHE_DIR__ --targets-file __TARGETS_FILE__ --tokens-file __TOKENS_FILE__
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__CACHE_DIR__
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

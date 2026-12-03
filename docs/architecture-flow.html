@@ -1,0 +1,1423 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeoServer Custom Metrics — 交互式全链路架构与状态流转图</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    @keyframes flowDash {
+      to { stroke-dashoffset: -28; }
+    }
+    .edge-flow {
+      stroke-dasharray: 8 6;
+      animation: flowDash 0.9s linear infinite;
+    }
+    .node-card {
+      cursor: pointer;
+      transition: transform 0.16s ease, filter 0.16s ease;
+    }
+    .node-card:hover {
+      filter: brightness(1.06);
+    }
+    svg text {
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+  <div class="max-w-7xl mx-auto px-3 sm:px-5 py-4 space-y-4 min-w-0">
+    <!-- Top Header -->
+    <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div class="min-w-0">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="px-2 py-0.5 rounded-md text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">Protocol v1</span>
+          <h1 class="text-base sm:text-lg font-bold tracking-tight">NeoServer Custom Metrics · 交互式全链路架构与状态流转图</h1>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)] mt-1">
+          基于官方 <code class="text-[var(--code-foreground)]">neoserver_metrics</code> 规范：覆盖单机（Linux / BusyBox / NAS）与多机 SSH 网关代理全链路、状态机与故障仿真、原子落盘并发时序及 JSON v1 实时校验。
+        </p>
+      </div>
+      <div class="flex items-center gap-2 text-xs shrink-0">
+        <span class="px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--content)] font-mono">stdout ≤ 2 MiB</span>
+        <span class="px-2.5 py-1 rounded-lg border border-[var(--border)] bg-[var(--content)] font-mono">exit 0 / 无回退</span>
+      </div>
+    </header>
+
+    <!-- Main Navigation Tabs -->
+    <nav class="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap pb-1 border-b border-[var(--border)]" role="tablist">
+      <button data-tab="arch" class="tab-btn px-3.5 py-2 rounded-lg text-xs font-semibold transition border border-transparent">
+        1. 全链路架构探索器
+      </button>
+      <button data-tab="state" class="tab-btn px-3.5 py-2 rounded-lg text-xs font-semibold transition border border-transparent">
+        2. 状态流转与 8 场景故障仿真
+      </button>
+      <button data-tab="atomic" class="tab-btn px-3.5 py-2 rounded-lg text-xs font-semibold transition border border-transparent">
+        3. 原子落盘并发时序
+      </button>
+      <button data-tab="sandbox" class="tab-btn px-3.5 py-2 rounded-lg text-xs font-semibold transition border border-transparent">
+        4. JSON v1 沙箱与部署命令生成
+      </button>
+    </nav>
+
+    <!-- ================================================================== -->
+    <!-- TAB 1: ARCHITECTURE EXPLORER                                        -->
+    <!-- ================================================================== -->
+    <section id="panel-arch" class="tab-panel space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2 bg-[var(--card)] border border-[var(--border)] rounded-xl p-3">
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="text-xs font-semibold text-[var(--muted-foreground)]">部署拓扑切换：</span>
+          <button id="topo-single-btn" class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition">
+            单机直连模式 (Linux / BusyBox / NAS)
+          </button>
+          <button id="topo-gateway-btn" class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition">
+            多机 SSH 网关模式 (Fleet Gateway)
+          </button>
+        </div>
+        <div class="text-xs text-[var(--muted-foreground)]">点击图中任意节点查看契约、红线与对应脚本</div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 min-w-0">
+        <!-- SVG Diagram Container -->
+        <div class="lg:col-span-2 bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 overflow-x-auto min-w-0">
+          <div id="arch-svg-wrap" class="min-w-[680px]"></div>
+        </div>
+
+        <!-- Node Inspector Panel -->
+        <aside class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 min-w-0">
+          <div class="flex items-center justify-between gap-2 border-b border-[var(--border)] pb-2">
+            <div>
+              <div id="insp-badge" class="text-xs font-mono text-[var(--primary)]">NODE INSPECTOR</div>
+              <h2 id="insp-title" class="text-sm font-bold mt-0.5">请选择左侧架构节点</h2>
+            </div>
+            <span id="insp-layer" class="px-2 py-0.5 rounded text-xs border border-[var(--border)] bg-[var(--content)] shrink-0">契约层</span>
+          </div>
+          <p id="insp-desc" class="text-xs text-[var(--muted-foreground)] leading-relaxed"></p>
+          <div class="space-y-2">
+            <div class="text-xs font-semibold">核心协议约束与红线</div>
+            <ul id="insp-rules" class="space-y-1.5 text-xs text-[var(--foreground)] list-disc pl-4"></ul>
+          </div>
+          <div class="space-y-1.5 pt-2 border-t border-[var(--border)]">
+            <div class="text-xs font-semibold">对应项目文件</div>
+            <div id="insp-files" class="flex flex-wrap gap-1.5"></div>
+          </div>
+          <div class="space-y-1.5 pt-2 border-t border-[var(--border)]">
+            <div class="text-xs font-semibold">实操命令 / 片段</div>
+            <pre id="insp-cmd" class="text-xs font-mono bg-[var(--content)] border border-[var(--border)] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap break-all"></pre>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 2: STATE MACHINE & FAILURE SIMULATOR                            -->
+    <!-- ================================================================== -->
+    <section id="panel-state" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="text-xs font-semibold">选择演练场景（共 8 条核心状态流转与故障路径）：</div>
+          <div class="flex items-center gap-1.5">
+            <button id="sim-prev" class="px-2.5 py-1 rounded-lg text-xs border border-[var(--border)] bg-[var(--content)] hover:opacity-80">上一步</button>
+            <button id="sim-play" class="px-3 py-1 rounded-lg text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)] hover:opacity-90">自动播放</button>
+            <button id="sim-next" class="px-2.5 py-1 rounded-lg text-xs border border-[var(--border)] bg-[var(--content)] hover:opacity-80">下一步</button>
+            <button id="sim-reset" class="px-2.5 py-1 rounded-lg text-xs border border-[var(--border)] bg-[var(--content)] hover:opacity-80">重置</button>
+          </div>
+        </div>
+        <div id="scenario-list" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2"></div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 min-w-0">
+        <!-- State Machine SVG -->
+        <div class="lg:col-span-2 bg-[var(--card)] border border-[var(--border)] rounded-xl p-3 overflow-x-auto min-w-0">
+          <div id="state-svg-wrap" class="min-w-[680px]"></div>
+        </div>
+
+        <!-- Step Detail + Simulated App Log -->
+        <aside class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 min-w-0">
+          <div class="flex items-center justify-between border-b border-[var(--border)] pb-2">
+            <div>
+              <div class="text-xs font-mono text-[var(--muted-foreground)]" id="sim-step-counter">STEP 1 / 6</div>
+              <h3 class="text-sm font-bold mt-0.5" id="sim-title">场景详情</h3>
+            </div>
+            <span id="sim-outcome-badge" class="px-2 py-0.5 rounded text-xs font-semibold">运行中</span>
+          </div>
+
+          <div id="sim-step-box" class="bg-[var(--content)] border border-[var(--border)] rounded-lg p-3 space-y-1.5">
+            <div id="sim-step-node" class="text-xs font-mono font-semibold text-[var(--primary)]"></div>
+            <p id="sim-step-desc" class="text-xs leading-relaxed"></p>
+          </div>
+
+          <div class="space-y-1">
+            <div class="text-xs font-semibold">流转轨迹</div>
+            <ol id="sim-trace" class="space-y-1 text-xs"></ol>
+          </div>
+
+          <div class="space-y-1.5 pt-2 border-t border-[var(--border)]">
+            <div class="text-xs font-semibold">NeoServer 端表现与 Settings → Logs 模拟</div>
+            <pre id="sim-log" class="text-xs font-mono bg-[var(--content)] border border-[var(--border)] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap"></pre>
+          </div>
+
+          <div class="space-y-1 pt-2 border-t border-[var(--border)]">
+            <div class="text-xs font-semibold">运维处置建议</div>
+            <p id="sim-fix" class="text-xs text-[var(--muted-foreground)] leading-relaxed"></p>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 3: ATOMIC CACHE CONCURRENCY TIMELINE                            -->
+    <!-- ================================================================== -->
+    <section id="panel-atomic" class="tab-panel hidden space-y-4">
+      <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-xs font-semibold text-[var(--muted-foreground)]">写入策略对比：</span>
+            <button id="atomic-safe-btn" class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition">
+              推荐：临时文件 + 校验 + 原子 mv
+            </button>
+            <button id="atomic-unsafe-btn" class="px-3 py-1.5 rounded-lg text-xs font-semibold border transition">
+              反例：直接重定向 &gt; latest.json 覆盖
+            </button>
+          </div>
+          <button id="atomic-play-btn" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--primary)] text-[var(--primary-foreground)]">
+            播放时间轴
+          </button>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 bg-[var(--content)] border border-[var(--border)] rounded-lg p-3">
+          <label class="text-xs flex flex-col gap-1.5">
+            <div class="flex justify-between">
+              <span class="text-[var(--muted-foreground)]">当前观测时刻 (T_now)</span>
+              <span id="t-now-label" class="font-mono font-semibold">450 ms</span>
+            </div>
+            <input id="t-now-slider" type="range" min="0" max="1000" step="10" value="450" class="accent-[var(--primary)] w-full" />
+          </label>
+          <label class="text-xs flex flex-col gap-1.5">
+            <div class="flex justify-between">
+              <span class="text-[var(--muted-foreground)]">NeoServer SSH 读取到达时刻 (T_ssh)</span>
+              <span id="t-ssh-label" class="font-mono font-semibold">420 ms</span>
+            </div>
+            <input id="t-ssh-slider" type="range" min="50" max="920" step="10" value="420" class="accent-[var(--chart-2)] w-full" />
+          </label>
+        </div>
+
+        <div class="overflow-x-auto">
+          <div id="atomic-svg-wrap" class="min-w-[680px]"></div>
+        </div>
+
+        <div id="atomic-verdict" class="rounded-xl border p-3.5 text-xs space-y-1.5"></div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 4: LIVE JSON V1 SANDBOX & DEPLOY COMMAND BUILDER                -->
+    <!-- ================================================================== -->
+    <section id="panel-sandbox" class="tab-panel hidden space-y-4">
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
+        <!-- JSON Editor & Fault Injectors -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 min-w-0">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h2 class="text-sm font-bold">JSON v1 协议规则实时校验沙箱</h2>
+            <div class="flex flex-wrap gap-1.5 text-xs">
+              <button data-preset="minimal" class="preset-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:opacity-80">最小合法</button>
+              <button data-preset="router" class="preset-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:opacity-80">官方路由器</button>
+              <button data-preset="gpu" class="preset-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)] hover:opacity-80">含 GPU+协议栈</button>
+            </div>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="text-xs text-[var(--muted-foreground)]">一键注入边界/违规用例测试校验引擎：</div>
+            <div class="flex flex-wrap gap-1.5 text-xs">
+              <button data-fault="dup_disk" class="fault-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)]">磁盘重名</button>
+              <button data-fault="mem_overflow" class="fault-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)]">内存总和超界</button>
+              <button data-fault="cores_mismatch" class="fault-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)]">cores≠coreCount</button>
+              <button data-fault="tcp_neg1" class="fault-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)]">tcp.maxConn=-1 (豁免)</button>
+              <button data-fault="neg_val" class="fault-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)]">普通负值</button>
+              <button data-fault="bad_def_if" class="fault-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)]">无效默认网卡</button>
+              <button data-fault="zero_temp" class="fault-btn px-2 py-1 rounded border border-[var(--border)] bg-[var(--content)]">温度=0 (告警)</button>
+            </div>
+          </div>
+
+          <textarea id="json-input" rows="16" spellcheck="false" class="w-full font-mono text-xs bg-[var(--content)] text-[var(--foreground)] border border-[var(--border)] rounded-lg p-3 focus:outline-none focus:ring-1 focus:ring-[var(--primary)]"></textarea>
+
+          <div id="validator-result" class="rounded-lg border p-3 text-xs space-y-1.5"></div>
+        </div>
+
+        <!-- Interactive Deployment Command Builder -->
+        <div class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 space-y-3 min-w-0">
+          <div class="border-b border-[var(--border)] pb-2">
+            <h2 class="text-sm font-bold">交互式部署命令生成器（对应 deploy.sh / 单文件分发包）</h2>
+            <p class="text-xs text-[var(--muted-foreground)] mt-0.5">勾选您的环境参数，即时生成非交互自动化部署命令与 NeoServer Startup Script。</p>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <label class="flex flex-col gap-1">
+              <span class="text-[var(--muted-foreground)]">部署拓扑</span>
+              <select id="cmd-mode" class="bg-[var(--content)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-[var(--foreground)]">
+                <option value="single">单机直连模式 (single)</option>
+                <option value="gateway">多机 SSH 网关模式 (gateway)</option>
+              </select>
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-[var(--muted-foreground)]">安装形态</span>
+              <select id="cmd-strategy" class="bg-[var(--content)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-[var(--foreground)]">
+                <option value="system">系统全局 PATH (/usr/local/bin)</option>
+                <option value="user">用户态 PATH (~/.local/bin + Startup Script)</option>
+                <option value="function">纯 Startup Script 函数 (仅单机)</option>
+              </select>
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-[var(--muted-foreground)]">采集引擎</span>
+              <select id="cmd-engine" class="bg-[var(--content)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-[var(--foreground)]">
+                <option value="auto">自动探测 (auto)</option>
+                <option value="posix">纯 POSIX sh/awk 零依赖 (BusyBox/路由器)</option>
+                <option value="python">Python3 增强版 (I/O+GPU+macOS)</option>
+              </select>
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-[var(--muted-foreground)]">后台调度器</span>
+              <select id="cmd-sched" class="bg-[var(--content)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-[var(--foreground)]">
+                <option value="auto">自动探测 (auto)</option>
+                <option value="systemd">systemd timer</option>
+                <option value="cron">cron (含亚分钟循环)</option>
+                <option value="daemon">POSIX 后台守护 (无 systemd/cron)</option>
+                <option value="none">不装调度器 (手动/测试)</option>
+              </select>
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-[var(--muted-foreground)]">采样间隔 (秒)</span>
+              <input id="cmd-interval" type="number" min="2" max="3600" value="10" class="bg-[var(--content)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-[var(--foreground)] font-mono" />
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-[var(--muted-foreground)]">NeoServer Server Name</span>
+              <input id="cmd-sname" type="text" value="Office Router" class="bg-[var(--content)] border border-[var(--border)] rounded-lg px-2.5 py-1.5 text-[var(--foreground)] font-mono" />
+            </label>
+          </div>
+
+          <div class="flex flex-wrap gap-3 text-xs pt-1">
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input id="cmd-standalone" type="checkbox" checked class="accent-[var(--primary)]" />
+              <span>使用单文件独立包 <code class="font-mono">dist/neoserver-metrics-deploy.sh</code></span>
+            </label>
+            <label class="flex items-center gap-1.5 cursor-pointer">
+              <input id="cmd-strict" type="checkbox" class="accent-[var(--primary)]" />
+              <span>开启严格过期退出 (strict-max-age=1)</span>
+            </label>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold">生成的部署命令</span>
+              <button id="copy-cmd-btn" class="px-2 py-0.5 rounded text-xs border border-[var(--border)] bg-[var(--content)] hover:opacity-80">复制命令</button>
+            </div>
+            <pre id="cmd-output" class="text-xs font-mono bg-[var(--content)] border border-[var(--border)] rounded-lg p-3 overflow-x-auto whitespace-pre-wrap break-all"></pre>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="text-xs font-semibold">配套 NeoServer App Startup Script / 验证指引</div>
+            <pre id="cmd-startup-out" class="text-xs font-mono bg-[var(--content)] border border-[var(--border)] rounded-lg p-3 overflow-x-auto whitespace-pre-wrap break-all"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    // Offline standalone browser fallback tokens (ONLY applied when host does not inject CSS variables)
+    (function ensureStandaloneTokens() {
+      var probe = getComputedStyle(document.documentElement).getPropertyValue('--background').trim();
+      if (probe) return;
+      var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      var tokens = dark ? {
+        '--background': '#0f172a', '--content': '#1e293b', '--card': '#162033',
+        '--border': '#334155', '--card-border': '#334155', '--foreground': '#f1f5f9',
+        '--muted-foreground': '#94a3b8', '--code-foreground': '#38bdf8',
+        '--primary': '#38bdf8', '--primary-foreground': '#082f49',
+        '--secondary': '#1e293b', '--secondary-foreground': '#e2e8f0',
+        '--accent': '#6366f1', '--success': '#22c55e', '--warning': '#f59e0b', '--error': '#ef4444',
+        '--chart-1': '#38bdf8', '--chart-2': '#a78bfa', '--chart-3': '#34d399',
+        '--chart-4': '#fbbf24', '--chart-5': '#fb7185', '--chart-6': '#60a5fa'
+      } : {
+        '--background': '#f8fafc', '--content': '#f1f5f9', '--card': '#ffffff',
+        '--border': '#cbd5e1', '--card-border': '#e2e8f0', '--foreground': '#0f172a',
+        '--muted-foreground': '#475569', '--code-foreground': '#0369a1',
+        '--primary': '#0284c7', '--primary-foreground': '#ffffff',
+        '--secondary': '#e2e8f0', '--secondary-foreground': '#0f172a',
+        '--accent': '#4f46e5', '--success': '#16a34a', '--warning': '#d97706', '--error': '#dc2626',
+        '--chart-1': '#0284c7', '--chart-2': '#7c3aed', '--chart-3': '#059669',
+        '--chart-4': '#d97706', '--chart-5': '#e11d48', '--chart-6': '#2563eb'
+      };
+      var root = document.documentElement.style;
+      Object.keys(tokens).forEach(function(k) { root.setProperty(k, tokens[k]); });
+    })();
+
+    // =========================================================================
+    // TAB SWITCHING
+    // =========================================================================
+    var currentTab = 'arch';
+    function switchTab(tabId) {
+      currentTab = tabId;
+      document.querySelectorAll('.tab-panel').forEach(function(p) {
+        p.classList.toggle('hidden', p.id !== 'panel-' + tabId);
+      });
+      document.querySelectorAll('.tab-btn').forEach(function(b) {
+        var active = b.dataset.tab === tabId;
+        b.style.backgroundColor = active ? 'var(--primary)' : 'var(--content)';
+        b.style.color = active ? 'var(--primary-foreground)' : 'var(--foreground)';
+        b.style.borderColor = active ? 'var(--primary)' : 'var(--border)';
+      });
+    }
+    document.querySelectorAll('.tab-btn').forEach(function(b) {
+      b.addEventListener('click', function() { switchTab(b.dataset.tab); });
+    });
+
+    // =========================================================================
+    // TAB 1: ARCHITECTURE EXPLORER
+    // =========================================================================
+    var currentTopo = 'single';
+    var selectedNodeId = 'app';
+
+    var ARCH_NODES = {
+      app: {
+        title: 'NeoServer 客户端 (iOS / iPadOS / macOS / Widget)',
+        layer: '展现与校验层',
+        desc: '所有端（iPhone / iPad / Mac App 与桌面组件）共享完全一致的 neoserver_metrics JSON v1 协议。刷新时建立 SSH 连接、校验返回 JSON 并渲染仪表盘与历史趋势图。',
+        rules: [
+          '首次刷新直接按 JSON 给定百分比渲染 CPU/网速，无需依赖前后两次差值',
+          '磁盘不做类型/路径自动过滤，但用户在 Select Disk 中隐藏的磁盘仍保持隐藏且不计入总量',
+          '若在 App 手动指定了 Default Network Interface 且存在于 JSON 中，App 选择覆盖 defaultInterface',
+          '校验失败或命令非零退出时直接报错，可在 Settings → Logs 查看 Custom metrics failed 精确定位字段'
+        ],
+        files: ['docs/deployment-guide.md'],
+        cmd: '# 在 NeoServer App 中核验：\n# 1. 下拉刷新仪表盘\n# 2. 异常时打开 Settings -> Logs 搜索 "Custom metrics failed"'
+      },
+      ssh: {
+        title: 'SSH 会话与 Startup Script 执行层',
+        layer: '传输与发现层',
+        desc: 'NeoServer 使用配置的 SSH 账号连入 POSIX Shell 宿主（Linux / macOS / BSD）。服务器配置的 Startup Script 会最先执行，随后检测 neoserver_metrics 是否可用。',
+        rules: [
+          'Startup Script 严禁调用 exit（会直接终止会话导致连接/采集失败）',
+          'Startup Script 严禁向 stdout 打印任何字符（包括 echo/MOTD），否则破坏 JSON 解析',
+          '部分 SSH 环境合并 stdout 与 stderr，生产正常执行时 stderr 亦须保持 0 字节静默',
+          '原生 Windows SSH 宿主仍走内置采集；监控 Windows 应经由 POSIX SSH 网关代理'
+        ],
+        files: ['templates/startup-script.sh.tmpl'],
+        cmd: '# 安全 Startup Script (用户级 PATH 扩展, 无 exit, 零输出):\ncase ":$PATH:" in\n  *":$HOME/.local/bin:"*) ;;\n  *) PATH="$HOME/.local/bin:$PATH"; export PATH ;;\nesac'
+      },
+      cmd_single: {
+        title: 'neoserver_metrics 单机极速读取器',
+        layer: '协议出口层',
+        desc: '位于 SSH 用户 PATH（如 /usr/local/bin 或 ~/.local/bin）或 Startup Script 函数。只负责毫秒级 exec cat 原子缓存文件，绝不在 SSH 同步路径上做慢速采集。',
+        rules: [
+          '唯一参数 $1 为 NeoServer 中填写的 Server Name（单机模式通常忽略但安全接收）',
+          '耗时受常规 SSH 超时约束，exec cat 通常 < 5ms',
+          '命令存在即彻底跳过内置采集与旧 Hook (neo_get_df / neo_get_temp)',
+          '存在但返回非零码 -> 报错且不回退；卸载删除命令 -> 下次刷新自动恢复内置采集'
+        ],
+        files: ['deploy.sh', 'dist/neoserver-metrics-deploy.sh'],
+        cmd: 'neoserver_metrics \'My Server\'; echo "exit=$?"\n# 校验 stdout 纯净度与 Schema v1:\npython3 validator/validate_metrics.py <(neoserver_metrics \'My Server\')'
+      },
+      cache_single: {
+        title: '原子缓存文件 (/var/lib/neoserver-metrics/latest.json)',
+        layer: '隔离缓冲层',
+        desc: '解耦慢速指标采集与快速 SSH 读取。后台采集器先写入同目录隐藏临时文件并校验，再经 POSIX rename(2) / mv -f 原子覆盖，彻底消除半写入 JSON 竞态。',
+        rules: [
+          '文件体积硬上限：<= 2,097,152 字节 (2 MiB)',
+          'timestamp 需随新样本递增；复读同一份缓存合法，但时间戳倒退会导致 iOS 历史图丢点',
+          '默认缓存超过 300s 仅写独立告警日志继续服务；可选开启 STRICT_MAX_AGE=1 强制报错'
+        ],
+        files: ['collectors/collect_posix.sh', 'collectors/collect_python.py'],
+        cmd: '# 原子落盘四步法:\n# 1. 写 .latest.json.tmp.$$ -> 2. 校验 <=2MB & Schema v1\n# 3. chmod 0644 -> 4. mv -f .latest.json.tmp.$$ latest.json'
+      },
+      collector_dual: {
+        title: '双引擎后台采集器 (POSIX sh/awk + Python3)',
+        layer: '数据生产层',
+        desc: '由 systemd timer / cron 微循环 / 轻量 POSIX daemon 周期驱动。首次冷启动自动做短窗差分采样，确保首次刷新就有真实 CPU 利用率与网卡/磁盘速率。',
+        rules: [
+          'POSIX 引擎：零外部依赖，兼容 BusyBox / OpenWrt / ASUSWRT-Merlin / Synology NAS',
+          'Python3 引擎：仅用标准库，完整覆盖 Linux/macOS、磁盘 I/O 等待、inode、全协议栈与可选 NVIDIA GPU',
+          '严格遵守“无法测量则省略字段”原则（如无温度传感器时省略 temperatureCelsius，不填 0）',
+          '磁盘按 name 全局去重；内存强制满足 used + buffer + cache <= total'
+        ],
+        files: ['collectors/collect_posix.sh', 'collectors/collect_python.py', 'templates/cron/collect-loop.sh', 'templates/systemd/neoserver-metrics-collector.timer'],
+        cmd: '# 纯 POSIX 零依赖执行:\nsh collectors/collect_posix.sh -o /var/lib/neoserver-metrics/latest.json\n# Python3 增强引擎（含发版前 Schema 校验）:\npython3 collectors/collect_python.py -o /var/lib/neoserver-metrics/latest.json --validate'
+      },
+      router_gw: {
+        title: '网关路由分发器 (case "$1" 精确匹配)',
+        layer: '网关路由层',
+        desc: '由 gateway/render_router.sh 根据 targets.tsv 自动生成静态 POSIX 单引号转义分发脚本。在 NeoServer 中为多台目标机填同一网关地址与各自唯一 Name。',
+        rules: [
+          '按 $1（Server Name）精确匹配（含大小写、空格、引号、中文），严禁 eval 防命令注入',
+          '未知 Name 必须输出 stderr 并 exit 2，严禁回退网关本机指标（杜绝静默串机）',
+          'JSON 内部 hostname 字段仅作 UI 展示，不参与网关路由',
+          '能力边界：仅仪表盘指标走路由；Terminal / SFTP / Containers / Process / vnStat 仍连网关本机'
+        ],
+        files: ['gateway/render_router.sh', 'deploy.sh'],
+        cmd: 'sh gateway/render_router.sh \\\n  --targets /etc/neoserver-metrics/targets.tsv \\\n  --cache-dir /var/lib/neoserver-metrics/targets \\\n  --output /usr/local/bin/neoserver_metrics'
+      },
+      cache_gw: {
+        title: '多目标隔离缓存池 (targets/<slug>.json)',
+        layer: '多租户缓冲层',
+        desc: '每个纳管目标拥有独立的原子缓存文件与最新时间戳记录。单个目标采集故障或校验失败绝不影响同网关其他目标机的正常刷新。',
+        rules: [
+          'slug 严格限制为 [a-zA-Z0-9._-]（禁止路径穿越与前导点）',
+          '入库前经 validate_metrics.py 拦截脏数据，旧健康缓存不被破坏',
+          '缺失缓存返回 exit 3，方便运维区分“未知目标 (exit 2)”与“尚未收到样本 (exit 3)”'
+        ],
+        files: ['validator/validate_metrics.py', 'gateway/gateway_push_server.py'],
+        cmd: '# 健康检查接口查看所有目标缓存年龄与体积:\ncurl -s http://127.0.0.1:9108/healthz | jq .'
+      },
+      ingest_pull: {
+        title: '网关汇聚通道 A：无代理 SSH Pull',
+        layer: '内网主动拉取',
+        desc: '网关定时通过 SSH 将轻量 collect_posix.sh 经 stdin 流式送入内网 Linux/路由器/NAS 执行（无需在目标机安装常驻软件），回收校验后原子写入目标缓存。',
+        rules: [
+          '使用 ssh -o BatchMode=yes -o ConnectTimeout=6 避免密码阻塞或卡死',
+          '目标机无需对外暴露公网 SSH，仅需网关单向可达',
+          '单台目标失联仅记录错误并继续拉取其余目标'
+        ],
+        files: ['gateway/gateway_ssh_pull.sh', 'collectors/collect_posix.sh'],
+        cmd: 'sh gateway/gateway_ssh_pull.sh \\\n  --targets /etc/neoserver-metrics/targets.tsv \\\n  --cache-dir /var/lib/neoserver-metrics/targets \\\n  --collector collectors/collect_posix.sh \\\n  --validator validator/validate_metrics.py'
+      },
+      ingest_push: {
+        title: '网关汇聚通道 B：HTTP Push + Windows / SNMP / API',
+        layer: '异构主动推送',
+        desc: '网关运行轻量 Python3 HTTP Push 接收端，接受 Windows PowerShell、NAS、容器或 SNMP/Prometheus 转换脚本推送的 JSON v1 样本。',
+        rules: [
+          '强制 Authorization: Bearer <per-target-token> 恒定时间比对鉴权',
+          '拒绝超过 2 MiB 的请求 (HTTP 413) 与任何违反 Schema v1 的样本 (HTTP 422)',
+          '默认监听 127.0.0.1:9108，公网/跨网段推送建议前置 TLS 反向代理 (Nginx/Caddy)'
+        ],
+        files: ['gateway/gateway_push_server.py', 'gateway/push_client_windows.ps1', 'templates/systemd/neoserver-metrics-gateway-push.service'],
+        cmd: '# Windows 目标机推送示例 (PowerShell):\n.\\push_client_windows.ps1 \\\n  -GatewayUrl "https://gw.example.com/api/v1/metrics/win-pc" \\\n  -BearerToken "<TARGET_TOKEN>"'
+      }
+    };
+
+    function renderArchSvg() {
+      var wrap = document.getElementById('arch-svg-wrap');
+      var isSingle = currentTopo === 'single';
+      document.getElementById('topo-single-btn').style.backgroundColor = isSingle ? 'var(--primary)' : 'var(--content)';
+      document.getElementById('topo-single-btn').style.color = isSingle ? 'var(--primary-foreground)' : 'var(--foreground)';
+      document.getElementById('topo-single-btn').style.borderColor = isSingle ? 'var(--primary)' : 'var(--border)';
+
+      document.getElementById('topo-gateway-btn').style.backgroundColor = !isSingle ? 'var(--primary)' : 'var(--content)';
+      document.getElementById('topo-gateway-btn').style.color = !isSingle ? 'var(--primary-foreground)' : 'var(--foreground)';
+      document.getElementById('topo-gateway-btn').style.borderColor = !isSingle ? 'var(--primary)' : 'var(--border)';
+
+      function box(id, x, y, w, h, title, sub, accentVar) {
+        var sel = selectedNodeId === id;
+        var stroke = sel ? 'var(--primary)' : 'var(--border)';
+        var sw = sel ? 2.5 : 1.2;
+        return '<g class="node-card" data-node="' + id + '">' +
+          '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="10" fill="var(--content)" stroke="' + stroke + '" stroke-width="' + sw + '"/>' +
+          '<rect x="' + x + '" y="' + y + '" width="5" height="' + h + '" rx="2" fill="' + accentVar + '"/>' +
+          '<text x="' + (x + 16) + '" y="' + (y + 24) + '" fill="var(--foreground)" font-size="13" font-weight="700">' + title + '</text>' +
+          '<text x="' + (x + 16) + '" y="' + (y + 44) + '" fill="var(--muted-foreground)" font-size="12">' + sub + '</text>' +
+          '</g>';
+      }
+
+      var svg = '';
+      if (isSingle) {
+        svg = '<svg viewBox="0 0 740 410" class="w-full h-auto">' +
+          '<defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)"/></marker>' +
+          '<marker id="arr2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-3)"/></marker></defs>' +
+          // Host zone outline
+          '<rect x="240" y="18" width="484" height="374" rx="14" fill="none" stroke="var(--border)" stroke-dasharray="6 4"/>' +
+          '<text x="256" y="38" fill="var(--muted-foreground)" font-size="12" font-weight="600">目标主机 (Standard Linux / BusyBox / OpenWrt / NAS / macOS)</text>' +
+          // Edges
+          '<path d="M 195 110 L 260 110" stroke="var(--primary)" stroke-width="2" class="edge-flow" marker-end="url(#arr)"/>' +
+          '<text x="200" y="98" fill="var(--primary)" font-size="12">SSH 刷新</text>' +
+          '<path d="M 450 110 L 500 110" stroke="var(--primary)" stroke-width="2" class="edge-flow" marker-end="url(#arr)"/>' +
+          '<text x="454" y="98" fill="var(--muted-foreground)" font-size="12">$1=Name</text>' +
+          '<path d="M 605 144 L 605 204" stroke="var(--primary)" stroke-width="2" class="edge-flow" marker-end="url(#arr)"/>' +
+          '<text x="614" y="178" fill="var(--primary)" font-size="12">exec cat (&lt;5ms)</text>' +
+          '<path d="M 450 326 L 500 245" stroke="var(--chart-3)" stroke-width="2" class="edge-flow" marker-end="url(#arr2)"/>' +
+          '<text x="415" y="274" fill="var(--chart-3)" font-size="12">校验 + 原子 mv</text>' +
+          // Return JSON path
+          '<path d="M 500 132 C 380 182, 260 182, 195 138" fill="none" stroke="var(--success)" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arr2)"/>' +
+          '<text x="275" y="178" fill="var(--success)" font-size="12">stdout: 单 JSON v1 (≤2MiB) · exit 0</text>' +
+          // Nodes
+          box('app', 16, 76, 178, 72, 'NeoServer 客户端', 'iOS / Mac / Widget', 'var(--chart-1)') +
+          box('ssh', 262, 76, 186, 72, 'SSH + Startup Script', '扩展 PATH / 严禁 exit', 'var(--chart-2)') +
+          box('cmd_single', 502, 76, 206, 72, 'neoserver_metrics', '极速读取器 · 无慢采集', 'var(--primary)') +
+          box('cache_single', 502, 206, 206, 72, '原子缓存 latest.json', 'temp -> validate -> mv', 'var(--chart-3)') +
+          box('collector_dual', 262, 294, 240, 76, '双引擎后台采集器', 'POSIX sh/awk 或 Python3', 'var(--chart-4)') +
+          // Scheduler badge
+          '<rect x="262" y="218" width="186" height="52" rx="8" fill="var(--background)" stroke="var(--border)"/>' +
+          '<text x="274" y="240" fill="var(--foreground)" font-size="12" font-weight="600">后台周期调度</text>' +
+          '<text x="274" y="258" fill="var(--muted-foreground)" font-size="12">systemd / cron / daemon</text>' +
+          '<path d="M 355 270 L 355 294" stroke="var(--muted-foreground)" stroke-width="1.5" marker-end="url(#arr)"/>' +
+          '</svg>';
+      } else {
+        svg = '<svg viewBox="0 0 760 440" class="w-full h-auto">' +
+          '<defs><marker id="arrg" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)"/></marker>' +
+          '<marker id="arrg2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-3)"/></marker></defs>' +
+          // Gateway Zone
+          '<rect x="218" y="14" width="298" height="412" rx="14" fill="none" stroke="var(--border)" stroke-dasharray="6 4"/>' +
+          '<text x="232" y="34" fill="var(--muted-foreground)" font-size="12" font-weight="600">SSH 网关机 (POSIX Shell + 路由表)</text>' +
+          // Fleet Zone
+          '<rect x="534" y="14" width="214" height="412" rx="14" fill="none" stroke="var(--border)" stroke-dasharray="6 4"/>' +
+          '<text x="548" y="34" fill="var(--muted-foreground)" font-size="12" font-weight="600">受控异构目标集群</text>' +
+          // Edges
+          '<path d="M 192 94 L 234 94" stroke="var(--primary)" stroke-width="2" class="edge-flow" marker-end="url(#arrg)"/>' +
+          '<text x="195" y="82" fill="var(--primary)" font-size="12">N 条目</text>' +
+          '<path d="M 366 132 L 366 168" stroke="var(--primary)" stroke-width="2" class="edge-flow" marker-end="url(#arrg)"/>' +
+          '<text x="374" y="155" fill="var(--primary)" font-size="12">$1 = 精确 Name</text>' +
+          '<path d="M 366 244 L 366 286" stroke="var(--primary)" stroke-width="2" class="edge-flow" marker-end="url(#arrg)"/>' +
+          '<text x="374" y="270" fill="var(--success)" font-size="12">命中 -> exec cat</text>' +
+          // Ingest edges
+          '<path d="M 550 130 L 498 310" stroke="var(--chart-3)" stroke-width="2" class="edge-flow" marker-end="url(#arrg2)"/>' +
+          '<path d="M 550 280 L 498 326" stroke="var(--chart-4)" stroke-width="2" class="edge-flow" marker-end="url(#arrg2)"/>' +
+          // Unknown reject callout
+          '<rect x="234" y="370" width="264" height="44" rx="8" fill="var(--background)" stroke="var(--error)"/>' +
+          '<text x="246" y="389" fill="var(--error)" font-size="12" font-weight="700">未知 $1 -> stderr + exit 2 (严禁回退本机)</text>' +
+          '<text x="246" y="406" fill="var(--muted-foreground)" font-size="12">边界: 终端/SFTP/容器/进程仍直连网关本机</text>' +
+          // Nodes
+          box('app', 14, 58, 178, 72, 'NeoServer 多条目', '同网关IP · 不同 Name', 'var(--chart-1)') +
+          box('ssh', 234, 58, 264, 72, '网关 SSH + Startup Script', '统一 SSH 入口 (无 exit)', 'var(--chart-2)') +
+          box('router_gw', 234, 170, 264, 74, '网关路由 neoserver_metrics', 'case "$1" 单引号精确匹配', 'var(--primary)') +
+          box('cache_gw', 234, 288, 264, 70, '多目标原子缓存池', 'targets/<slug>.json', 'var(--chart-3)') +
+          box('ingest_pull', 550, 74, 184, 96, 'SSH Pull 汇聚', 'OpenWrt / 内网 Linux', 'var(--chart-3)') +
+          box('ingest_push', 550, 224, 184, 110, 'HTTP Push / API', 'Windows / NAS / SNMP', 'var(--chart-4)') +
+          '</svg>';
+      }
+      wrap.innerHTML = svg;
+      wrap.querySelectorAll('.node-card').forEach(function(el) {
+        el.addEventListener('click', function() {
+          selectedNodeId = el.getAttribute('data-node');
+          renderArchSvg();
+          renderInspector();
+        });
+      });
+    }
+
+    function renderInspector() {
+      var data = ARCH_NODES[selectedNodeId] || ARCH_NODES.app;
+      document.getElementById('insp-badge').textContent = 'NODE · ' + selectedNodeId.toUpperCase();
+      document.getElementById('insp-title').textContent = data.title;
+      document.getElementById('insp-layer').textContent = data.layer;
+      document.getElementById('insp-desc').textContent = data.desc;
+      document.getElementById('insp-rules').innerHTML = data.rules.map(function(r) {
+        return '<li>' + r + '</li>';
+      }).join('');
+      document.getElementById('insp-files').innerHTML = data.files.map(function(f) {
+        return '<span class="px-2 py-0.5 rounded text-xs font-mono bg-[var(--content)] border border-[var(--border)]">' + f + '</span>';
+      }).join('');
+      document.getElementById('insp-cmd').textContent = data.cmd;
+    }
+
+    document.getElementById('topo-single-btn').addEventListener('click', function() {
+      currentTopo = 'single';
+      if (!ARCH_NODES[selectedNodeId] || ['router_gw','cache_gw','ingest_pull','ingest_push'].indexOf(selectedNodeId) >= 0) {
+        selectedNodeId = 'cmd_single';
+      }
+      renderArchSvg();
+      renderInspector();
+    });
+    document.getElementById('topo-gateway-btn').addEventListener('click', function() {
+      currentTopo = 'gateway';
+      if (['cmd_single','cache_single','collector_dual'].indexOf(selectedNodeId) >= 0) {
+        selectedNodeId = 'router_gw';
+      }
+      renderArchSvg();
+      renderInspector();
+    });
+
+    // =========================================================================
+    // TAB 2: STATE MACHINE & 8-SCENARIO SIMULATOR
+    // =========================================================================
+    var SCENARIOS = [
+      {
+        id: 'single_ok',
+        label: '1. 单机正常刷新',
+        badge: '成功渲染',
+        badgeColor: 'var(--success)',
+        steps: [
+          { node: 'S0', text: '用户在 NeoServer 下拉刷新或桌面 Widget 触发定时拉取。' },
+          { node: 'S1', text: '建立 SSH 会话并首先执行 Startup Script（无 exit、零 stdout）。' },
+          { node: 'S2', text: '检测 command -v neoserver_metrics 命中！自动跳过内置采集与旧 Hook (neo_get_df/temp)。' },
+          { node: 'S3', text: '执行 neoserver_metrics \'Office Router\'，单机读取器毫秒级 exec cat latest.json。' },
+          { node: 'S4', text: '退出码为 0、stdout 为 1,420 字节 (<= 2 MiB)、stderr 为空。' },
+          { node: 'S5', text: 'JSON v1 语法、必填字段与所有不变量校验全部通过。' },
+          { node: 'S6', text: '仪表盘首次刷新即展示精确 CPU/内存/磁盘/网速，并追加时间序列历史点。' }
+        ],
+        log: '[OK] Custom metrics loaded (1420 B, exit=0)\n     hostname="router-office" version=1 ts=1792022410.25\n     Dashboard & iOS History Chart updated.',
+        fix: '最佳实践：后台采集器间隔 10s 原子更新缓存，NeoServer 刷新延迟稳定 < 50ms。'
+      },
+      {
+        id: 'missing_fallback',
+        label: '2. 未安装自动回退',
+        badge: '内置采集',
+        badgeColor: 'var(--chart-1)',
+        steps: [
+          { node: 'S0', text: 'NeoServer 触发常规指标刷新。' },
+          { node: 'S1', text: 'SSH 连接成功并执行 Startup Script。' },
+          { node: 'S2', text: '在当前 SSH 用户 PATH 及 Shell 函数中均未找到 neoserver_metrics。' },
+          { node: 'SB', text: '无缝走内置采集流程（读取 /proc、df、top 及旧 Hook neo_get_df/temp），不受任何影响。' }
+        ],
+        log: '[INFO] neoserver_metrics not found in PATH or shell functions.\n       Falling back to NeoServer built-in metrics collection.',
+        fix: '未安装或卸载后此为预期行为。若您已安装却仍走了内置采集，请检查非登录 SSH 的 PATH 或 Startup Script。'
+      },
+      {
+        id: 'nonzero_error',
+        label: '3. 非零退出(不回退)',
+        badge: 'UI 报错',
+        badgeColor: 'var(--error)',
+        steps: [
+          { node: 'S0', text: 'NeoServer 触发刷新。' },
+          { node: 'S1', text: 'SSH 会话就绪。' },
+          { node: 'S2', text: '检测到 neoserver_metrics 存在 -> 锁定自定义协议，不再执行内置采集！' },
+          { node: 'S3', text: '执行 neoserver_metrics，因缓存尚未生成/权限不足返回 exit=3。' },
+          { node: 'S4', text: '退出码检测失败 (exit != 0)，直接进入错误终止态。' },
+          { node: 'SE', text: '服务器卡片展示错误状态，绝不回退到内置采集！' }
+        ],
+        log: '[ERROR] Custom metrics failed: command exited with status 3\n        (Built-in fallback is intentionally disabled when command exists)',
+        fix: '以与 NeoServer 相同的 SSH 用户登录手动执行 `neoserver_metrics \'Server Name\'; echo exit=$?`，确认缓存文件存在且可读。'
+      },
+      {
+        id: 'gw_unknown',
+        label: '4. 网关未知目标 exit 2',
+        badge: '防串机拦截',
+        badgeColor: 'var(--warning)',
+        steps: [
+          { node: 'S0', text: '用户在 NeoServer 重命名了服务器为 "Office Router 2"，但未同步网关 targets.tsv。' },
+          { node: 'S1', text: '连入 SSH 网关。' },
+          { node: 'S2', text: '命中网关版 neoserver_metrics。' },
+          { node: 'S3', text: 'case "$1" 精确匹配失败，触发兜底 *) 分支：写 stderr 并返回 exit 2（绝不返回网关本机数据！）。' },
+          { node: 'S4', text: '检测到 exit=2。' },
+          { node: 'SE', text: 'UI 立即显式报错提醒，成功防止将网关本机指标错误张冠李戴到路由器卡片上。' }
+        ],
+        log: '[ERROR] Custom metrics failed: command exited with status 2\n        stderr: Unknown metrics target: Office Router 2',
+        fix: '运行交互式脚本 deploy.sh -> 模式 2 更新目标 Name（精确区分大小写与空格）并重新渲染路由脚本。'
+      },
+      {
+        id: 'stdout_polluted',
+        label: '5. stdout 遭杂音污染',
+        badge: 'JSON 损坏',
+        badgeColor: 'var(--error)',
+        steps: [
+          { node: 'S0', text: 'NeoServer 触发刷新。' },
+          { node: 'S1', text: 'Startup Script 中误写了 echo "Welcome" 或 SSH 合并了 stderr 警告到 stdout。' },
+          { node: 'S2', text: '命中 neoserver_metrics。' },
+          { node: 'S3', text: '输出变成 "Welcome\\n{\\"version\\":1,...}"。' },
+          { node: 'S4', text: '退出码虽为 0，但 stdout 含非 JSON 前缀。' },
+          { node: 'S5', text: 'JSON 解析器直接失败拒收整份样本。' },
+          { node: 'SE', text: '仪表盘显示错误，Logs 记录 JSON parse error。' }
+        ],
+        log: '[ERROR] Custom metrics failed: invalid JSON near "Welcome"\n        (Full metrics payload is never written to logs)',
+        fix: '确保 Startup Script、.bashrc 与采集读取器在正常路径下 stdout 仅含单个 JSON 且 stderr 为 0 字节；运行 deploy.sh 模式 3 自检。'
+      },
+      {
+        id: 'schema_violation',
+        label: '6. Schema 不变量违例',
+        badge: '整包拒收',
+        badgeColor: 'var(--error)',
+        steps: [
+          { node: 'S0', text: 'NeoServer 触发刷新。' },
+          { node: 'S1', text: 'SSH 与 Startup Script 正常。' },
+          { node: 'S2', text: '命中 neoserver_metrics。' },
+          { node: 'S3', text: '返回完整语法合法的 JSON 文本。' },
+          { node: 'S4', text: 'exit=0 且 <= 2 MiB。' },
+          { node: 'S5', text: 'Schema 校验发现违例：如 disks[].name 重复、used+buffer+cache > total 或 cores.length != coreCount！' },
+          { node: 'SE', text: '整份样本被严格拒收，Logs 精准指出首个违规字段路径。' }
+        ],
+        log: '[ERROR] Custom metrics failed: metrics.disks[1].name duplicate disk name "/dev/sda1"\n        (or metrics.disks[0].usedBytes is out of range)',
+        fix: '启用本项目的 validator/validate_metrics.py 在发布原子缓存前做强门禁拦截，脏样本绝不覆盖健康缓存。'
+      },
+      {
+        id: 'ts_backwards',
+        label: '7. timestamp 倒退丢点',
+        badge: '历史图丢点',
+        badgeColor: 'var(--warning)',
+        steps: [
+          { node: 'S0', text: '节点发生 NTP 校时回拨或手工恢复了旧样本文件。' },
+          { node: 'S1', text: 'SSH 正常连入。' },
+          { node: 'S2', text: '命中 neoserver_metrics。' },
+          { node: 'S3', text: '返回 JSON，但 timestamp=1792022300 小于上一次收到的 1792022400。' },
+          { node: 'S4', text: 'exit=0，体积合法。' },
+          { node: 'S5', text: 'JSON Schema 合法（复读相同时间戳允许，但更旧时间戳会被识别）。' },
+          { node: 'SW', text: '当前卡片仍可显示，但比前一样本更旧的样本可能被 iOS 历史折线图丢弃！' }
+        ],
+        log: '[WARN] Sample timestamp (1792022300) < previous (1792022400)\n       Current reading shown; iOS history chart may omit older sample.',
+        fix: '本项目双引擎采集器内置单调时间戳护栏 (ts = max(now, prev_ts + 0.001))，杜绝时钟回拨引起的断崖丢点。'
+      },
+      {
+        id: 'rollback_builtin',
+        label: '8. 卸载平滑回退内置',
+        badge: '零停机恢复',
+        badgeColor: 'var(--success)',
+        steps: [
+          { node: 'S0', text: '运维执行 deploy.sh --mode uninstall 移除 neoserver_metrics 与定时任务。' },
+          { node: 'S1', text: '下次刷新连入 SSH（同时已清空 Startup Script 中的函数定义）。' },
+          { node: 'S2', text: '检测 command -v neoserver_metrics 返回不存在。' },
+          { node: 'SB', text: 'NeoServer 自动切回内置采集，无需重启服务端或重新添加服务器条目。' }
+        ],
+        log: '[INFO] neoserver_metrics removed from PATH.\n       Next refresh seamlessly resumes built-in metrics collection.',
+        fix: '安全回退验证：以 SSH 用户执行 `command -v neoserver_metrics || echo CLEAN` 确认完全移除。'
+      }
+    ];
+
+    var activeScenarioIdx = 0;
+    var activeStepIdx = 0;
+    var simTimer = null;
+
+    var STATE_POS = {
+      S0: { x: 20,  y: 36,  w: 155, h: 52, label: 'S0 触发刷新', sub: 'App / Widget' },
+      S1: { x: 210, y: 36,  w: 175, h: 52, label: 'S1 SSH + Startup', sub: '先执行 · 严禁 exit' },
+      S2: { x: 425, y: 36,  w: 195, h: 52, label: 'S2 命令发现', sub: 'neoserver_metrics?' },
+      SB: { x: 425, y: 142, w: 195, h: 54, label: 'Built-in 内置采集', sub: '不存在 -> 无缝回退' },
+      S3: { x: 20,  y: 154, w: 185, h: 54, label: 'S3 执行与路由', sub: '单机cat / 网关case $1' },
+      S4: { x: 235, y: 154, w: 165, h: 54, label: 'S4 退出码与流门禁', sub: 'exit=0 · ≤2MiB' },
+      S5: { x: 235, y: 266, w: 185, h: 54, label: 'S5 Schema v1 校验', sub: '必填/范围/不变量' },
+      S6: { x: 20,  y: 266, w: 185, h: 54, label: 'S6 仪表盘与历史图', sub: '首次即准确渲染' },
+      SW: { x: 20,  y: 348, w: 185, h: 52, label: 'W1 历史图丢点告警', sub: 'ts 倒退被忽略' },
+      SE: { x: 455, y: 266, w: 220, h: 66, label: 'E1 错误态 (绝不回退)', sub: 'Logs: Custom metrics failed' }
+    };
+
+    var STATE_EDGES = [
+      ['S0', 'S1', ''],
+      ['S1', 'S2', ''],
+      ['S2', 'SB', '不存在'],
+      ['S2', 'S3', '存在(跳内置)'],
+      ['S3', 'S4', ''],
+      ['S4', 'S5', 'exit=0'],
+      ['S4', 'SE', 'exit!=0'],
+      ['S5', 'S6', '合规'],
+      ['S5', 'SW', 'ts倒退'],
+      ['S5', 'SE', '解析/不变量错']
+    ];
+
+    function renderScenarioButtons() {
+      var list = document.getElementById('scenario-list');
+      list.innerHTML = SCENARIOS.map(function(sc, idx) {
+        var active = idx === activeScenarioIdx;
+        return '<button data-sc="' + idx + '" class="text-left px-2.5 py-2 rounded-lg border text-xs transition flex items-center justify-between gap-2" style="background:' +
+          (active ? 'var(--primary)' : 'var(--content)') + ';color:' +
+          (active ? 'var(--primary-foreground)' : 'var(--foreground)') + ';border-color:' +
+          (active ? 'var(--primary)' : 'var(--border)') + '">' +
+          '<span class="font-semibold truncate">' + sc.label + '</span>' +
+          '<span class="px-1.5 py-0.5 rounded text-[11px] shrink-0" style="background:var(--background);color:' + sc.badgeColor + '">' + sc.badge + '</span>' +
+          '</button>';
+      }).join('');
+      list.querySelectorAll('button').forEach(function(btn) {
+        btn.addEventListener('click', function() {
+          stopSimTimer();
+          activeScenarioIdx = parseInt(btn.dataset.sc, 10);
+          activeStepIdx = 0;
+          renderSim();
+        });
+      });
+    }
+
+    function renderSim() {
+      renderScenarioButtons();
+      var sc = SCENARIOS[activeScenarioIdx];
+      var visited = {};
+      var visitedEdges = {};
+      for (var i = 0; i <= activeStepIdx; i++) {
+        visited[sc.steps[i].node] = true;
+        if (i > 0) visitedEdges[sc.steps[i - 1].node + '->' + sc.steps[i].node] = true;
+      }
+      var currNode = sc.steps[activeStepIdx].node;
+
+      var svg = '<svg viewBox="0 0 700 418" class="w-full h-auto">' +
+        '<defs><marker id="sarr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-foreground)"/></marker>' +
+        '<marker id="sarr-hi" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--primary)"/></marker></defs>';
+
+      STATE_EDGES.forEach(function(e) {
+        var a = STATE_POS[e[0]], b = STATE_POS[e[1]];
+        var ax = a.x + a.w / 2, ay = a.y + a.h / 2;
+        var bx = b.x + b.w / 2, by = b.y + b.h / 2;
+        var key = e[0] + '->' + e[1];
+        var hi = !!visitedEdges[key];
+        var stroke = hi ? 'var(--primary)' : 'var(--border)';
+        var marker = hi ? 'url(#sarr-hi)' : 'url(#sarr)';
+        var cls = hi ? 'edge-flow' : '';
+        var d;
+        if (e[0] === 'S2' && e[1] === 'S3') {
+          d = 'M ' + (a.x + 30) + ' ' + (a.y + a.h) + ' L ' + (b.x + b.w / 2) + ' ' + b.y;
+        } else if (e[0] === 'S4' && e[1] === 'SE') {
+          d = 'M ' + (a.x + a.w) + ' ' + (a.y + a.h - 10) + ' L ' + (b.x + 30) + ' ' + b.y;
+        } else if (Math.abs(ay - by) < 25) {
+          var sx = ax < bx ? a.x + a.w : a.x;
+          var ex = ax < bx ? b.x : b.x + b.w;
+          d = 'M ' + sx + ' ' + ay + ' L ' + ex + ' ' + by;
+        } else {
+          var sy = ay < by ? a.y + a.h : a.y;
+          var ey = ay < by ? b.y : b.y + b.h;
+          d = 'M ' + ax + ' ' + sy + ' L ' + bx + ' ' + ey;
+        }
+        svg += '<path d="' + d + '" fill="none" stroke="' + stroke + '" stroke-width="' + (hi ? 2.5 : 1.3) + '" class="' + cls + '" marker-end="' + marker + '"/>';
+        if (e[2]) {
+          var mx = (ax + bx) / 2, my = (ay + by) / 2 - 4;
+          svg += '<text x="' + mx + '" y="' + my + '" text-anchor="middle" fill="' + (hi ? 'var(--primary)' : 'var(--muted-foreground)') + '" font-size="12">' + e[2] + '</text>';
+        }
+      });
+
+      Object.keys(STATE_POS).forEach(function(k) {
+        var n = STATE_POS[k];
+        var isCurr = k === currNode;
+        var isVis = !!visited[k];
+        var border = isCurr ? sc.badgeColor : (isVis ? 'var(--primary)' : 'var(--border)');
+        var bg = isCurr ? 'var(--card)' : 'var(--content)';
+        var sw = isCurr ? 2.8 : (isVis ? 1.8 : 1.1);
+        svg += '<g>' +
+          '<rect x="' + n.x + '" y="' + n.y + '" width="' + n.w + '" height="' + n.h + '" rx="9" fill="' + bg + '" stroke="' + border + '" stroke-width="' + sw + '" opacity="' + (isVis ? '1' : '0.58') + '"/>' +
+          '<text x="' + (n.x + 12) + '" y="' + (n.y + 22) + '" fill="var(--foreground)" font-size="12" font-weight="700">' + n.label + '</text>' +
+          '<text x="' + (n.x + 12) + '" y="' + (n.y + 40) + '" fill="var(--muted-foreground)" font-size="12">' + n.sub + '</text>' +
+          '</g>';
+      });
+
+      svg += '</svg>';
+      document.getElementById('state-svg-wrap').innerHTML = svg;
+
+      document.getElementById('sim-step-counter').textContent = 'STEP ' + (activeStepIdx + 1) + ' / ' + sc.steps.length;
+      document.getElementById('sim-title').textContent = sc.label;
+      var badgeEl = document.getElementById('sim-outcome-badge');
+      badgeEl.textContent = sc.badge;
+      badgeEl.style.backgroundColor = 'var(--content)';
+      badgeEl.style.color = sc.badgeColor;
+      badgeEl.style.border = '1px solid ' + sc.badgeColor;
+
+      document.getElementById('sim-step-node').textContent = '当前状态: ' + STATE_POS[currNode].label;
+      document.getElementById('sim-step-desc').textContent = sc.steps[activeStepIdx].text;
+      document.getElementById('sim-trace').innerHTML = sc.steps.map(function(st, i) {
+        var done = i <= activeStepIdx;
+        var cur = i === activeStepIdx;
+        return '<li class="px-2 py-1 rounded flex items-start gap-2 ' + (cur ? 'font-semibold' : '') + '" style="background:' +
+          (cur ? 'var(--content)' : 'transparent') + ';opacity:' + (done ? '1' : '0.45') + '">' +
+          '<span class="font-mono shrink-0" style="color:' + (cur ? sc.badgeColor : 'var(--primary)') + '">' + st.node + '</span>' +
+          '<span>' + st.text + '</span></li>';
+      }).join('');
+      document.getElementById('sim-log').textContent = sc.log;
+      document.getElementById('sim-fix').textContent = sc.fix;
+    }
+
+    function stopSimTimer() {
+      if (simTimer) { clearInterval(simTimer); simTimer = null; }
+      document.getElementById('sim-play').textContent = '自动播放';
+    }
+    document.getElementById('sim-prev').addEventListener('click', function() {
+      stopSimTimer();
+      activeStepIdx = Math.max(0, activeStepIdx - 1);
+      renderSim();
+    });
+    document.getElementById('sim-next').addEventListener('click', function() {
+      stopSimTimer();
+      var sc = SCENARIOS[activeScenarioIdx];
+      activeStepIdx = Math.min(sc.steps.length - 1, activeStepIdx + 1);
+      renderSim();
+    });
+    document.getElementById('sim-reset').addEventListener('click', function() {
+      stopSimTimer();
+      activeStepIdx = 0;
+      renderSim();
+    });
+    document.getElementById('sim-play').addEventListener('click', function() {
+      if (simTimer) { stopSimTimer(); return; }
+      var sc = SCENARIOS[activeScenarioIdx];
+      if (activeStepIdx >= sc.steps.length - 1) activeStepIdx = 0;
+      document.getElementById('sim-play').textContent = '暂停';
+      renderSim();
+      simTimer = setInterval(function() {
+        var curSc = SCENARIOS[activeScenarioIdx];
+        if (activeStepIdx < curSc.steps.length - 1) {
+          activeStepIdx++;
+          renderSim();
+        } else {
+          stopSimTimer();
+        }
+      }, 1150);
+    });
+
+    // =========================================================================
+    // TAB 3: ATOMIC SWAP CONCURRENCY TIMELINE
+    // =========================================================================
+    var atomicSafe = true;
+    var atomicTimer = null;
+
+    function renderAtomic() {
+      var tNow = parseInt(document.getElementById('t-now-slider').value, 10);
+      var tSsh = parseInt(document.getElementById('t-ssh-slider').value, 10);
+      document.getElementById('t-now-label').textContent = tNow + ' ms';
+      document.getElementById('t-ssh-label').textContent = tSsh + ' ms';
+
+      document.getElementById('atomic-safe-btn').style.backgroundColor = atomicSafe ? 'var(--primary)' : 'var(--content)';
+      document.getElementById('atomic-safe-btn').style.color = atomicSafe ? 'var(--primary-foreground)' : 'var(--foreground)';
+      document.getElementById('atomic-safe-btn').style.borderColor = atomicSafe ? 'var(--primary)' : 'var(--border)';
+
+      document.getElementById('atomic-unsafe-btn').style.backgroundColor = !atomicSafe ? 'var(--error)' : 'var(--content)';
+      document.getElementById('atomic-unsafe-btn').style.color = !atomicSafe ? '#ffffff' : 'var(--foreground)';
+      document.getElementById('atomic-unsafe-btn').style.borderColor = !atomicSafe ? 'var(--error)' : 'var(--border)';
+
+      // Scale: 0..1000 ms mapped to x=130..700 (width 570)
+      function mx(ms) { return 130 + (ms / 1000) * 570; }
+
+      var svg = '<svg viewBox="0 0 730 230" class="w-full h-auto">' +
+        // Grid lines
+        [0, 200, 400, 600, 800, 1000].map(function(ms) {
+          var x = mx(ms);
+          return '<line x1="' + x + '" y1="26" x2="' + x + '" y2="195" stroke="var(--border)" stroke-dasharray="3 3"/>' +
+                 '<text x="' + x + '" y="214" text-anchor="middle" fill="var(--muted-foreground)" font-size="12">' + ms + 'ms</text>';
+        }).join('') +
+        // Row labels
+        '<text x="12" y="64" fill="var(--foreground)" font-size="12" font-weight="700">后台采集器</text>' +
+        '<text x="12" y="80" fill="var(--muted-foreground)" font-size="12">Collector</text>' +
+        '<text x="12" y="142" fill="var(--foreground)" font-size="12" font-weight="700">SSH 并发读</text>' +
+        '<text x="12" y="158" fill="var(--muted-foreground)" font-size="12">exec cat</text>';
+
+      if (atomicSafe) {
+        svg +=
+          '<rect x="' + mx(60) + '" y="46" width="' + (mx(320) - mx(60)) + '" height="36" rx="6" fill="var(--chart-1)" opacity="0.85"/>' +
+          '<text x="' + mx(190) + '" y="68" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="600">采集 /proc + 写 .tmp</text>' +
+          '<rect x="' + mx(330) + '" y="46" width="' + (mx(540) - mx(330)) + '" height="36" rx="6" fill="var(--chart-2)" opacity="0.85"/>' +
+          '<text x="' + mx(435) + '" y="68" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="600">Schema v1 & ≤2MB 校验</text>' +
+          '<rect x="' + mx(550) + '" y="46" width="' + (mx(610) - mx(550)) + '" height="36" rx="6" fill="var(--success)"/>' +
+          '<text x="' + mx(580) + '" y="68" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="700">mv</text>' +
+          // Inode indicator
+          '<text x="' + mx(280) + '" y="106" text-anchor="middle" fill="var(--muted-foreground)" font-size="12">latest.json -> inode #4021 (完整旧样本)</text>' +
+          '<text x="' + mx(780) + '" y="106" text-anchor="middle" fill="var(--success)" font-size="12">latest.json -> inode #4022 (完整新样本)</text>';
+      } else {
+        svg +=
+          '<rect x="' + mx(60) + '" y="46" width="' + (mx(200) - mx(60)) + '" height="36" rx="6" fill="var(--chart-1)" opacity="0.85"/>' +
+          '<text x="' + mx(130) + '" y="68" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="600">截断清空 0B</text>' +
+          '<rect x="' + mx(205) + '" y="46" width="' + (mx(580) - mx(205)) + '" height="36" rx="6" fill="var(--error)" opacity="0.85"/>' +
+          '<text x="' + mx(392) + '" y="68" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="700">高危窗口：流式半写入 latest.json</text>' +
+          '<text x="' + mx(392) + '" y="106" text-anchor="middle" fill="var(--error)" font-size="12">此窗口内文件处于不完整 JSON 状态！</text>';
+      }
+
+      // SSH read bar
+      var sshColor = 'var(--success)';
+      if (!atomicSafe && tSsh >= 60 && tSsh <= 580) sshColor = 'var(--error)';
+      svg += '<rect x="' + mx(tSsh) + '" y="130" width="' + (mx(tSsh + 45) - mx(tSsh)) + '" height="34" rx="6" fill="' + sshColor + '"/>' +
+        '<text x="' + mx(tSsh + 22) + '" y="151" text-anchor="middle" fill="#ffffff" font-size="12" font-weight="700">cat</text>';
+
+      // Now cursor
+      svg += '<line x1="' + mx(tNow) + '" y1="22" x2="' + mx(tNow) + '" y2="196" stroke="var(--warning)" stroke-width="2"/>' +
+        '<circle cx="' + mx(tNow) + '" cy="22" r="4" fill="var(--warning)"/></svg>';
+
+      document.getElementById('atomic-svg-wrap').innerHTML = svg;
+
+      var vBox = document.getElementById('atomic-verdict');
+      if (atomicSafe) {
+        var beforeSwap = tSsh < 580;
+        vBox.style.borderColor = 'var(--success)';
+        vBox.style.backgroundColor = 'var(--content)';
+        vBox.innerHTML = '<div class="font-bold" style="color:var(--success)">✅ 零撕裂安全读取（POSIX rename 原子指针切换）</div>' +
+          '<p>当 SSH 读取在 <code>' + tSsh + ' ms</code> 到达时：' +
+          (beforeSwap
+            ? '此时新样本仍在 <code>.latest.json.tmp</code> 中采集/校验，<code>exec cat</code> 打开的是完好无损的 <b>inode #4021（上一轮完整样本）</b>。即使读到一半发生了 <code>mv</code>，已打开的文件描述符仍完整读完旧 inode。'
+            : '原子 <code>mv -f</code> 已完成目录项切换，<code>exec cat</code> 直接打开 <b>inode #4022（本轮完整新样本）</b>，且已经通过 2 MiB 与 Schema v1 校验。') +
+          '</p>';
+      } else {
+        var torn = tSsh >= 60 && tSsh <= 580;
+        vBox.style.borderColor = torn ? 'var(--error)' : 'var(--warning)';
+        vBox.style.backgroundColor = 'var(--content)';
+        vBox.innerHTML = torn
+          ? '<div class="font-bold" style="color:var(--error)">💥 竞态命中！读到截断或半写入 JSON -> NeoServer 直接报错不回退</div>' +
+            '<p>在 <code>' + tSsh + ' ms</code> 时刻，直接重定向写入 <code>&gt; latest.json</code> 刚清空文件或只写了一半字节，<code>exec cat</code> 读出空文件或残缺 JSON，导致 NeoServer 触发 <code>Custom metrics failed: unexpected EOF</code>！</p>'
+          : '<div class="font-bold" style="color:var(--warning)">⚠️ 暂时躲过窗口，但仍存在高危竞态</div><p>将 SSH 到达滑块拖到 <b>60ms ~ 580ms</b> 之间，即可复现半写入文件撕裂故障。</p>';
+      }
+    }
+
+    document.getElementById('atomic-safe-btn').addEventListener('click', function() { atomicSafe = true; renderAtomic(); });
+    document.getElementById('atomic-unsafe-btn').addEventListener('click', function() { atomicSafe = false; renderAtomic(); });
+    document.getElementById('t-now-slider').addEventListener('input', renderAtomic);
+    document.getElementById('t-ssh-slider').addEventListener('input', renderAtomic);
+    document.getElementById('atomic-play-btn').addEventListener('click', function() {
+      var btn = document.getElementById('atomic-play-btn');
+      if (atomicTimer) {
+        clearInterval(atomicTimer); atomicTimer = null; btn.textContent = '播放时间轴'; return;
+      }
+      btn.textContent = '暂停';
+      var sl = document.getElementById('t-now-slider');
+      var cur = parseInt(sl.value, 10);
+      if (cur >= 1000) cur = 0;
+      atomicTimer = setInterval(function() {
+        cur += 20;
+        if (cur > 1000) { clearInterval(atomicTimer); atomicTimer = null; btn.textContent = '播放时间轴'; return; }
+        sl.value = String(cur);
+        renderAtomic();
+      }, 60);
+    });
+
+    // =========================================================================
+    // TAB 4: LIVE JSON V1 VALIDATOR & CLI BUILDER
+    // =========================================================================
+    var PRESETS = {
+      minimal: {
+        version: 1,
+        timestamp: 1792022400,
+        hostname: 'nas',
+        os: 'BusyBox Linux',
+        uptimeSeconds: 3600,
+        cpu: { coreCount: 1, usagePercent: 5 },
+        memory: { totalBytes: 268435456, usedBytes: 67108864 },
+        disks: [],
+        network: { interfaces: [] }
+      },
+      router: {
+        version: 1,
+        timestamp: 1792022400,
+        hostname: 'router-office',
+        os: 'ASUSWRT-Merlin 3004.388.12_2',
+        uptimeSeconds: 86461,
+        cpu: {
+          model: 'Router CPU',
+          coreCount: 2,
+          usagePercent: 18.5,
+          userPercent: 12,
+          systemPercent: 6.5,
+          temperatureCelsius: 52,
+          cores: [{ usagePercent: 17 }, { usagePercent: 20 }]
+        },
+        load: { one: 0.25, five: 0.15, fifteen: 0.1 },
+        memory: {
+          totalBytes: 524288000,
+          usedBytes: 209715200,
+          availableBytes: 314572800,
+          bufferBytes: 10485760,
+          cacheBytes: 104857600
+        },
+        swap: { totalBytes: 1073741824, usedBytes: 1048576 },
+        disks: [{
+          name: '/dev/sda1',
+          type: 'ext4',
+          mount: '/tmp/mnt/SSD_120GB',
+          totalBytes: 117609832448,
+          usedBytes: 71489859584,
+          availableBytes: 40101621760,
+          usedPercent: 64,
+          inodes: { total: 100000, used: 2000 },
+          io: { readBytesPerSecond: 1048576, writeBytesPerSecond: 524288, readBytes: 1073741825, writeBytes: 536870913, readIOPS: 50, writeIOPS: 25, readWaitMilliseconds: 2, writeWaitMilliseconds: 3 }
+        }],
+        network: {
+          defaultInterface: 'br0',
+          interfaces: [{ name: 'br0', receivedBytes: 1073741824, sentBytes: 536870912, receiveBytesPerSecond: 102400, sendBytesPerSecond: 51200, rxPackets: 10000, txPackets: 8000 }]
+        },
+        protocols: { tcp: { maxConn: -1, currEstab: 8, inSegs: 1000, outSegs: 800, retransSegs: 2 } }
+      },
+      gpu: {
+        version: 1,
+        timestamp: 1792022460.5,
+        hostname: 'ai-node-01',
+        os: 'Ubuntu 24.04.1 LTS',
+        uptimeSeconds: 432100,
+        cpu: { model: 'AMD EPYC 7543', coreCount: 2, usagePercent: 31.2, cores: [{ usagePercent: 28.4 }, { usagePercent: 34.0 }] },
+        memory: { totalBytes: 68719476736, usedBytes: 21474836480, bufferBytes: 536870912, cacheBytes: 8589934592, availableBytes: 47244640256 },
+        disks: [{ name: '/dev/nvme0n1p1', type: 'ext4', mount: '/', totalBytes: 500000000000, usedBytes: 120000000000, availableBytes: 360000000000 }],
+        network: { defaultInterface: 'eth0', interfaces: [{ name: 'eth0', receivedBytes: 9876543210, sentBytes: 1234567890, receiveBytesPerSecond: 5242880, sendBytesPerSecond: 1048576 }] },
+        protocols: { tcp: { maxConn: -1, currEstab: 42 }, udp: { inDatagrams: 5000, outDatagrams: 4900 } },
+        gpus: [{
+          id: 'GPU-0',
+          productName: 'NVIDIA RTX 4090',
+          usagePercent: 76,
+          encoderPercent: 12,
+          decoderPercent: 5,
+          fanPercent: 55,
+          temperatureCelsius: 68,
+          memory: { totalBytes: 25769803776, usedBytes: 18253611008 },
+          power: { state: 'P0', drawWatts: 310.5, limitWatts: 450 },
+          processes: [{ pid: 4102, name: 'python3', usedMemoryBytes: 17179869184 }]
+        }]
+      }
+    };
+
+    function validateClientJson(text) {
+      var errors = [], warnings = [];
+      var bytes = new TextEncoder().encode(text).length;
+      if (bytes === 0) return { ok: false, bytes: 0, errors: ['metrics: payload is empty'], warnings: [] };
+      if (bytes > 2097152) return { ok: false, bytes: bytes, errors: ['metrics: payload exceeds 2 MiB limit (' + bytes + ' bytes)'], warnings: [] };
+
+      var d;
+      try { d = JSON.parse(text); } catch (e) {
+        return { ok: false, bytes: bytes, errors: ['metrics: invalid JSON (' + e.message + ')'], warnings: [] };
+      }
+      if (!d || typeof d !== 'object' || Array.isArray(d)) {
+        return { ok: false, bytes: bytes, errors: ['metrics: root must be a JSON object'], warnings: [] };
+      }
+
+      function checkLimits(v, p) {
+        if (typeof v === 'string') {
+          var bl = new TextEncoder().encode(v).length;
+          if (bl > 4096) errors.push(p + ': UTF-8 length ' + bl + ' exceeds 4096');
+        } else if (Array.isArray(v)) {
+          if (v.length > 256) errors.push(p + ': array length ' + v.length + ' exceeds 256');
+          v.forEach(function(item, i) { checkLimits(item, p + '[' + i + ']'); });
+        } else if (v && typeof v === 'object') {
+          Object.keys(v).forEach(function(k) { checkLimits(v[k], p + '.' + k); });
+        }
+      }
+      checkLimits(d, 'metrics');
+
+      function num(v, p, min, max, intOnly) {
+        if (typeof v !== 'number' || !isFinite(v)) { errors.push(p + ': must be a finite JSON number'); return null; }
+        if (intOnly && !Number.isInteger(v)) { errors.push(p + ': must be an integer'); return null; }
+        if (v < min || v > max) { errors.push(p + ': is out of range [' + min + ', ' + max + '], got ' + v); return null; }
+        return v;
+      }
+
+      if (d.version !== 1) errors.push('metrics.version: must be 1');
+      if (typeof d.timestamp !== 'number' || d.timestamp <= 0 || d.timestamp > 9e15) errors.push('metrics.timestamp: must be > 0');
+      if (typeof d.hostname !== 'string' || !d.hostname.trim()) errors.push('metrics.hostname: required non-empty string');
+      if (typeof d.os !== 'string' || !d.os.trim()) errors.push('metrics.os: required non-empty string');
+      num(d.uptimeSeconds, 'metrics.uptimeSeconds', 0, 1e12, false);
+
+      // CPU
+      if (!d.cpu || typeof d.cpu !== 'object') {
+        errors.push('metrics.cpu: required object');
+      } else {
+        num(d.cpu.usagePercent, 'metrics.cpu.usagePercent', 0, 100, false);
+        var cc = num(d.cpu.coreCount, 'metrics.cpu.coreCount', 1, 65536, true);
+        if (d.cpu.temperatureCelsius !== undefined && d.cpu.temperatureCelsius !== null) {
+          var t = num(d.cpu.temperatureCelsius, 'metrics.cpu.temperatureCelsius', 0, 1000, false);
+          if (t === 0) warnings.push('metrics.cpu.temperatureCelsius: value is 0 (omit field when no real sensor exists)');
+        }
+        if (d.cpu.cores !== undefined && d.cpu.cores !== null) {
+          if (!Array.isArray(d.cpu.cores)) errors.push('metrics.cpu.cores: must be array');
+          else {
+            if (cc !== null && d.cpu.cores.length !== cc) errors.push('metrics.cpu.cores: length ' + d.cpu.cores.length + ' != coreCount (' + cc + ')');
+            d.cpu.cores.forEach(function(c, i) {
+              if (!c || typeof c !== 'object') errors.push('metrics.cpu.cores[' + i + ']: must be object');
+              else num(c.usagePercent, 'metrics.cpu.cores[' + i + '].usagePercent', 0, 100, false);
+            });
+          }
+        }
+      }
+
+      // Memory
+      if (!d.memory || typeof d.memory !== 'object') {
+        errors.push('metrics.memory: required object');
+      } else {
+        var mt = num(d.memory.totalBytes, 'metrics.memory.totalBytes', 0, 9e15, false);
+        var mu = num(d.memory.usedBytes, 'metrics.memory.usedBytes', 0, 9e15, false);
+        var mb = d.memory.bufferBytes != null ? num(d.memory.bufferBytes, 'metrics.memory.bufferBytes', 0, 9e15, false) : 0;
+        var mc = d.memory.cacheBytes != null ? num(d.memory.cacheBytes, 'metrics.memory.cacheBytes', 0, 9e15, false) : 0;
+        var ma = d.memory.availableBytes != null ? num(d.memory.availableBytes, 'metrics.memory.availableBytes', 0, 9e15, false) : null;
+        if (mt !== null && mu !== null && mb !== null && mc !== null && (mu + mb + mc > mt)) {
+          errors.push('metrics.memory: usedBytes + bufferBytes + cacheBytes exceeds totalBytes');
+        }
+        if (mt !== null && ma !== null && ma > mt) errors.push('metrics.memory.availableBytes: exceeds totalBytes');
+      }
+
+      // Disks
+      if (!Array.isArray(d.disks)) {
+        errors.push('metrics.disks: required array');
+      } else {
+        var dNames = {};
+        d.disks.forEach(function(dk, i) {
+          var p = 'metrics.disks[' + i + ']';
+          if (!dk || typeof dk !== 'object') { errors.push(p + ': must be object'); return; }
+          if (typeof dk.name !== 'string' || !dk.name.trim()) errors.push(p + '.name: required non-empty string');
+          else if (dNames[dk.name]) errors.push(p + '.name: duplicate disk name "' + dk.name + '" rejects whole sample');
+          else dNames[dk.name] = true;
+          if (typeof dk.mount !== 'string' || !dk.mount.trim()) errors.push(p + '.mount: required non-empty string');
+          var dt = num(dk.totalBytes, p + '.totalBytes', 0, 9e15, false);
+          var du = num(dk.usedBytes, p + '.usedBytes', 0, 9e15, false);
+          var da = num(dk.availableBytes, p + '.availableBytes', 0, 9e15, false);
+          if (dt !== null && du !== null && du > dt) errors.push(p + '.usedBytes: is out of range (> totalBytes)');
+          if (dt !== null && da !== null && da > dt) errors.push(p + '.availableBytes: is out of range (> totalBytes)');
+        });
+      }
+
+      // Network
+      if (!d.network || !Array.isArray(d.network.interfaces)) {
+        errors.push('metrics.network.interfaces: required array');
+      } else {
+        var iNames = {};
+        d.network.interfaces.forEach(function(ifc, i) {
+          var p = 'metrics.network.interfaces[' + i + ']';
+          if (typeof ifc.name !== 'string' || !ifc.name.trim()) errors.push(p + '.name: required');
+          else if (iNames[ifc.name]) errors.push(p + '.name: duplicate interface "' + ifc.name + '"');
+          else iNames[ifc.name] = true;
+          num(ifc.receivedBytes, p + '.receivedBytes', 0, 9e15, false);
+          num(ifc.sentBytes, p + '.sentBytes', 0, 9e15, false);
+          num(ifc.receiveBytesPerSecond, p + '.receiveBytesPerSecond', 0, 9e15, false);
+          num(ifc.sendBytesPerSecond, p + '.sendBytesPerSecond', 0, 9e15, false);
+        });
+        if (d.network.interfaces.length > 0) {
+          if (!d.network.defaultInterface || !iNames[d.network.defaultInterface]) {
+            errors.push('metrics.network.defaultInterface: must match an interface in network.interfaces');
+          }
+        }
+      }
+
+      // Load (optional)
+      if (d.load !== undefined && d.load !== null) {
+        if (typeof d.load !== 'object' || Array.isArray(d.load)) errors.push('metrics.load: must be object');
+        else {
+          ['one', 'five', 'fifteen'].forEach(function(k) {
+            if (d.load[k] !== undefined && d.load[k] !== null) num(d.load[k], 'metrics.load.' + k, 0, 9e15, false);
+          });
+        }
+      }
+
+      // Swap (optional)
+      if (d.swap !== undefined && d.swap !== null) {
+        if (typeof d.swap !== 'object' || Array.isArray(d.swap)) errors.push('metrics.swap: must be object');
+        else {
+          var st = d.swap.totalBytes != null ? num(d.swap.totalBytes, 'metrics.swap.totalBytes', 0, 9e15, false) : 0;
+          var su = d.swap.usedBytes != null ? num(d.swap.usedBytes, 'metrics.swap.usedBytes', 0, 9e15, false) : 0;
+          if (st !== null && su !== null && su > st) errors.push('metrics.swap.usedBytes: exceeds totalBytes');
+        }
+      }
+
+      // Protocols
+      if (d.protocols && typeof d.protocols === 'object') {
+        ['ip', 'icmp', 'tcp', 'udp'].forEach(function(proto) {
+          if (d.protocols[proto] && typeof d.protocols[proto] === 'object') {
+            Object.keys(d.protocols[proto]).forEach(function(k) {
+              var minV = (proto === 'tcp' && k === 'maxConn') ? -1 : 0;
+              num(d.protocols[proto][k], 'metrics.protocols.' + proto + '.' + k, minV, 9e15, false);
+            });
+          }
+        });
+      }
+
+      // GPUs (optional)
+      if (d.gpus !== undefined && d.gpus !== null) {
+        if (!Array.isArray(d.gpus)) errors.push('metrics.gpus: must be array');
+        else {
+          var gIds = {};
+          d.gpus.forEach(function(g, i) {
+            var p = 'metrics.gpus[' + i + ']';
+            if (!g || typeof g !== 'object') { errors.push(p + ': must be object'); return; }
+            if (g.id === undefined || g.id === null || String(g.id).trim() === '') errors.push(p + '.id: required');
+            else if (gIds[String(g.id)]) errors.push(p + '.id: duplicate GPU id "' + g.id + '"');
+            else gIds[String(g.id)] = true;
+            if (typeof g.productName !== 'string' || !g.productName.trim()) errors.push(p + '.productName: required non-empty string');
+            ['usagePercent', 'encoderPercent', 'decoderPercent', 'fanPercent'].forEach(function(pk) {
+              if (g[pk] !== undefined && g[pk] !== null) num(g[pk], p + '.' + pk, 0, 100, false);
+            });
+            if (g.temperatureCelsius !== undefined && g.temperatureCelsius !== null) {
+              num(g.temperatureCelsius, p + '.temperatureCelsius', 0, 1000, false);
+            }
+          });
+        }
+      }
+
+      return { ok: errors.length === 0, bytes: bytes, errors: errors, warnings: warnings };
+    }
+
+    function runSandboxValidation() {
+      var res = validateClientJson(document.getElementById('json-input').value);
+      var box = document.getElementById('validator-result');
+      box.style.backgroundColor = 'var(--content)';
+      box.style.borderColor = res.ok ? (res.warnings.length ? 'var(--warning)' : 'var(--success)') : 'var(--error)';
+
+      var html = '<div class="flex items-center justify-between font-bold" style="color:' +
+        (res.ok ? 'var(--success)' : 'var(--error)') + '">' +
+        '<span>' + (res.ok ? '✅ JSON v1 协议合规 (NeoServer 准入通过)' : '❌ 样本将被 NeoServer 拒收 (Custom metrics failed)') + '</span>' +
+        '<span class="font-mono text-[var(--muted-foreground)]">' + res.bytes + ' / 2097152 B</span></div>';
+
+      if (res.errors.length) {
+        html += '<ul class="list-disc pl-4 space-y-1 font-mono" style="color:var(--error)">' +
+          res.errors.map(function(e) { return '<li>' + e + '</li>'; }).join('') + '</ul>';
+      }
+      if (res.warnings.length) {
+        html += '<ul class="list-disc pl-4 space-y-1 font-mono" style="color:var(--warning)">' +
+          res.warnings.map(function(w) { return '<li>WARN: ' + w + '</li>'; }).join('') + '</ul>';
+      }
+      box.innerHTML = html;
+    }
+
+    document.querySelectorAll('.preset-btn').forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        document.getElementById('json-input').value = JSON.stringify(PRESETS[btn.dataset.preset], null, 2);
+        runSandboxValidation();
+      });
+    });
+
+    document.querySelectorAll('.fault-btn').forEach(function(btn) {
+      btn.addEventListener('click', function() {
+        var obj = JSON.parse(JSON.stringify(PRESETS.router));
+        var f = btn.dataset.fault;
+        if (f === 'dup_disk') obj.disks.push(JSON.parse(JSON.stringify(obj.disks[0])));
+        else if (f === 'mem_overflow') obj.memory.cacheBytes = obj.memory.totalBytes;
+        else if (f === 'cores_mismatch') obj.cpu.cores = [{ usagePercent: 17 }];
+        else if (f === 'tcp_neg1') obj.protocols.tcp.maxConn = -1;
+        else if (f === 'neg_val') obj.load.one = -0.5;
+        else if (f === 'bad_def_if') obj.network.defaultInterface = 'eth99';
+        else if (f === 'zero_temp') obj.cpu.temperatureCelsius = 0;
+        document.getElementById('json-input').value = JSON.stringify(obj, null, 2);
+        runSandboxValidation();
+      });
+    });
+
+    document.getElementById('json-input').addEventListener('input', runSandboxValidation);
+
+    // Command Builder
+    function updateCmdBuilder() {
+      var mode = document.getElementById('cmd-mode').value;
+      var strat = document.getElementById('cmd-strategy').value;
+      var engine = document.getElementById('cmd-engine').value;
+      var sched = document.getElementById('cmd-sched').value;
+      var interval = document.getElementById('cmd-interval').value || '10';
+      var sname = document.getElementById('cmd-sname').value || 'Office Router';
+      var standalone = document.getElementById('cmd-standalone').checked;
+      var strict = document.getElementById('cmd-strict').checked ? '1' : '0';
+
+      var entry = standalone ? 'sh dist/neoserver-metrics-deploy.sh' : 'sh deploy.sh';
+      var qName = "'" + sname.replace(/'/g, "'\\''") + "'";
+      var slug = sname.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'target-1';
+
+      var cmd = '';
+      if (mode === 'single') {
+        cmd = entry + ' --non-interactive \\\n' +
+          '  --mode single \\\n' +
+          '  --install-strategy ' + strat + ' \\\n' +
+          '  --engine ' + engine + ' \\\n' +
+          '  --scheduler ' + sched + ' \\\n' +
+          '  --interval ' + interval + ' \\\n' +
+          '  --strict-max-age ' + strict + ' \\\n' +
+          '  --server-name ' + qName;
+      } else {
+        cmd = entry + ' --non-interactive \\\n' +
+          '  --mode gateway \\\n' +
+          '  --install-strategy ' + (strat === 'function' ? 'user' : strat) + ' \\\n' +
+          '  --strict-max-age ' + strict + ' \\\n' +
+          '  --enable-push-server \\\n' +
+          '  --add-target ' + "'" + sname.replace(/'/g, "'\\''") + '|' + slug + '|http_push|-' + "'";
+      }
+      document.getElementById('cmd-output').textContent = cmd;
+
+      var startup = '';
+      if (strat === 'user') {
+        startup += '# NeoServer -> Edit Server -> Startup Script (严禁含 exit):\ncase ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) PATH="$HOME/.local/bin:$PATH"; export PATH ;; esac\n\n';
+      } else if (strat === 'function' && mode === 'single') {
+        startup += '# NeoServer -> Edit Server -> Startup Script (纯函数模式, 严禁含 exit):\nneoserver_metrics() { cat "$HOME/.local/share/neoserver-metrics/latest.json"; }\n\n';
+      } else {
+        startup += '# 系统全局 PATH 模式通常无需填写 Startup Script。\n\n';
+      }
+      startup += '# 手工验收命令 (使用与 NeoServer 相同的 SSH 账号):\nneoserver_metrics ' + qName + '; echo "exit=$?"';
+      document.getElementById('cmd-startup-out').textContent = startup;
+    }
+
+    ['cmd-mode','cmd-strategy','cmd-engine','cmd-sched','cmd-interval','cmd-sname','cmd-standalone','cmd-strict'].forEach(function(id) {
+      document.getElementById(id).addEventListener('change', updateCmdBuilder);
+      document.getElementById(id).addEventListener('input', updateCmdBuilder);
+    });
+    document.getElementById('copy-cmd-btn').addEventListener('click', function() {
+      var txt = document.getElementById('cmd-output').textContent;
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(txt).then(function() {
+          var b = document.getElementById('copy-cmd-btn');
+          b.textContent = '已复制';
+          setTimeout(function() { b.textContent = '复制命令'; }, 1200);
+        });
+      }
+    });
+
+    // Init all views
+    switchTab('arch');
+    renderArchSvg();
+    renderInspector();
+    renderSim();
+    renderAtomic();
+    document.getElementById('json-input').value = JSON.stringify(PRESETS.router, null, 2);
+    runSandboxValidation();
+    updateCmdBuilder();
+  </script>
+</body>
+</html>
