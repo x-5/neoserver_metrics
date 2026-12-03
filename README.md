@@ -6,7 +6,7 @@
 
 - **双拓扑完整支持**
   - **单机直连模式**：支持标准 Linux、macOS 以及 BusyBox / OpenWrt / ASUSWRT-Merlin / Synology NAS 等轻量无 Python 环境；提供系统全局 `PATH`、用户态 `PATH + Startup Script`、纯 Shell 函数三种安装形态。
-  - **多机 SSH 网关代理模式**：单台 POSIX SSH 网关统一纳管多台异构目标（支持内网无代理 **SSH Pull**、带 Bearer Token 鉴权与实时校验的 **HTTP Push**、**Windows PowerShell 推送客户端**及外部 SNMP/API 适配）；严格静态单引号转义防注入、未知目标必返 `exit 2` 杜绝串机。
+  - **多机 SSH 网关代理模式**：单台 POSIX SSH 网关统一纳管多台异构目标（支持内网无代理 **SSH Pull**、带 Bearer Token 鉴权与实时校验的 **HTTP Push**、**Windows PowerShell 推送客户端**及外部 SNMP/API 适配）；**双端热查表设计**（`neoserver_metrics` 经 `ENVIRON` + `awk` 实时查 `targets.tsv`，Push 服务按 `mtime` 自动热加载 `targets.tsv` / `tokens.tsv`），增删主机与吊销 Token **零重渲染、零重启**，未知目标必返 `exit 2` 杜绝串机。
 - **双引擎自适应采集**
   - [`collectors/collect_posix.sh`](collectors/collect_posix.sh)：纯 POSIX `sh` + `awk` 零外部依赖采集器（兼容 BusyBox `awk` / `dash` / `mawk` / `gawk`），冷启动短窗差分保证首次刷新即准确。
   - [`collectors/collect_python.py`](collectors/collect_python.py)：Python 3.8+ 纯标准库增强采集器，支持 Linux/macOS、磁盘 I/O（吞吐/IOPS/等待 ms）、inode、完整 14 项网卡计数、4 协议栈统计与可选 NVIDIA GPU。
@@ -61,8 +61,8 @@ neoserver_metrics/
 │   ├── collect_posix.sh               # 零依赖纯 POSIX sh/awk 采集器
 │   └── collect_python.py              # Python3 增强采集器 (Linux/macOS/GPU)
 ├── gateway/
-│   ├── render_router.sh               # 安全静态 case "$1" 网关路由生成器
-│   ├── gateway_push_server.py         # 网关 HTTP Push 接收守护 (Token+校验+原子落盘)
+│   ├── render_router.sh               # 双端热查表网关路由安装器 (ENVIRON+awk 实时查表 / 可选 --static)
+│   ├── gateway_push_server.py         # 网关 HTTP Push 接收守护 (mtime 热加载+Token+校验+原子落盘)
 │   ├── gateway_ssh_pull.sh            # 网关无代理 SSH Pull 汇聚脚本
 │   └── push_client_windows.ps1        # Windows 目标机 PowerShell 推送客户端
 ├── validator/

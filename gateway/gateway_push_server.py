@@ -6,8 +6,12 @@ Accepts metrics pushed by Windows hosts, NAS devices, IoT/routers, or custom age
     Authorization: Bearer <token>
     Content-Type: application/json
 
-Validates every payload against NeoServer Custom Metrics JSON v1 BEFORE atomically
-replacing <cache_dir>/<slug>.json. Never overwrites a healthy cache with invalid data.
+Key guarantees:
+- Hot-reloads BOTH targets.tsv (slug allowlist) and tokens.tsv (per-target Bearer
+  tokens) automatically whenever file mtime_ns or size changes — ZERO restarts needed
+  when adding, renaming, or revoking targets.
+- Validates every payload against NeoServer Custom Metrics JSON v1 BEFORE atomically
+  replacing <cache_dir>/<slug>.json. Never overwrites a healthy cache with invalid data.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set, Tuple
 
 # Ensure sibling validator module is importable
 _ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -38,39 +42,109 @@ SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 MAX_BODY_BYTES = validate_metrics.MAX_PAYLOAD_BYTES
 
 
+def _file_sig(path: Path) -> Optional[Tuple[int, int, int]]:
+    """Return (inode, mtime_ns, size) signature for reliable hot-reload detection."""
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def load_slugs_from_targets(targets_file: Path) -> Set[str]:
+    slugs: Set[str] = set()
+    try:
+        for line in targets_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1].strip():
+                slugs.add(parts[1].strip())
+    except OSError:
+        pass
+    return slugs
+
+
+def load_tokens_file(tokens_file: Path) -> Dict[str, str]:
+    tokens: Dict[str, str] = {}
+    try:
+        for line in tokens_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t") if "\t" in line else line.split(":", 1)
+            if len(parts) >= 2:
+                slug = parts[0].strip()
+                tok = parts[1].strip()
+                if slug and tok:
+                    tokens[slug] = tok
+    except OSError:
+        pass
+    return tokens
+
+
 class GatewayState:
     def __init__(
         self,
         cache_dir: Path,
         global_token: Optional[str],
         tokens_file: Optional[Path],
-        allowed_slugs: Optional[set],
+        targets_file: Optional[Path] = None,
         reject_backwards_ts: bool = False,
     ) -> None:
         self.cache_dir = cache_dir
         self.global_token = global_token
         self.tokens_file = tokens_file
-        self.allowed_slugs = allowed_slugs
+        self.targets_file = targets_file
         self.reject_backwards_ts = reject_backwards_ts
         self._lock = threading.Lock()
+        self._config_lock = threading.Lock()
         self._last_ts: Dict[str, float] = {}
+
+        # Hot-reload caches keyed by (inode, mtime_ns, size)
+        self._targets_sig: Optional[Tuple[int, int, int]] = None
+        self._targets_slugs: Set[str] = set()
+        self._tokens_sig: Optional[Tuple[int, int, int]] = None
+        self._tokens_map: Dict[str, str] = {}
+
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-    def _load_per_target_tokens(self) -> Dict[str, str]:
-        if not self.tokens_file or not self.tokens_file.is_file():
+    def get_allowed_slugs(self) -> Optional[Set[str]]:
+        """Hot-reload allowed slugs from targets_file whenever inode/mtime_ns/size changes."""
+        if not self.targets_file:
+            return None
+        with self._config_lock:
+            sig = _file_sig(self.targets_file)
+            if sig is None:
+                self._targets_sig = None
+                self._targets_slugs = set()
+                return set()
+            if sig != self._targets_sig:
+                self._targets_slugs = load_slugs_from_targets(self.targets_file)
+                self._targets_sig = sig
+            return set(self._targets_slugs)
+
+    def _get_per_target_tokens(self) -> Dict[str, str]:
+        """Hot-reload per-target tokens from tokens_file whenever inode/mtime_ns/size changes."""
+        if not self.tokens_file:
             return {}
-        tokens: Dict[str, str] = {}
-        try:
-            for line in self.tokens_file.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split("\t") if "\t" in line else line.split(":", 1)
-                if len(parts) >= 2:
-                    tokens[parts[0].strip()] = parts[1].strip()
-        except OSError:
-            pass
-        return tokens
+        with self._config_lock:
+            sig = _file_sig(self.tokens_file)
+            if sig is None:
+                self._tokens_sig = None
+                self._tokens_map = {}
+                return {}
+            if sig != self._tokens_sig:
+                self._tokens_map = load_tokens_file(self.tokens_file)
+                self._tokens_sig = sig
+            return dict(self._tokens_map)
+
+    def is_slug_allowed(self, slug: str) -> bool:
+        allowed = self.get_allowed_slugs()
+        if allowed is None:
+            return True
+        return slug in allowed
 
     def is_authorized(self, slug: str, auth_header: Optional[str]) -> bool:
         if not auth_header or not auth_header.startswith("Bearer "):
@@ -78,7 +152,7 @@ class GatewayState:
         presented = auth_header[7:].strip()
         if not presented:
             return False
-        per_target = self._load_per_target_tokens()
+        per_target = self._get_per_target_tokens()
         if slug in per_target:
             return hmac.compare_digest(presented, per_target[slug])
         if self.global_token:
@@ -90,7 +164,12 @@ class GatewayState:
             prev_ts = self._last_ts.get(slug)
             ok, errors, warnings = validate_metrics.validate_bytes(raw, prev_timestamp=prev_ts)
             if not ok:
-                return {"ok": False, "status": HTTPStatus.UNPROCESSABLE_ENTITY, "errors": errors, "warnings": warnings}
+                return {
+                    "ok": False,
+                    "status": HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "errors": errors,
+                    "warnings": warnings,
+                }
 
             parsed = json.loads(raw.decode("utf-8"))
             ts = float(parsed["timestamp"])
@@ -118,10 +197,21 @@ class GatewayState:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
-                return {"ok": False, "status": HTTPStatus.INTERNAL_SERVER_ERROR, "errors": [str(exc)], "warnings": []}
+                return {
+                    "ok": False,
+                    "status": HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "errors": [str(exc)],
+                    "warnings": [],
+                }
 
             self._last_ts[slug] = ts
-            return {"ok": True, "status": HTTPStatus.OK, "bytes": len(raw), "timestamp": ts, "warnings": warnings}
+            return {
+                "ok": True,
+                "status": HTTPStatus.OK,
+                "bytes": len(raw),
+                "timestamp": ts,
+                "warnings": warnings,
+            }
 
     def health(self) -> Dict[str, Any]:
         now = time.time()
@@ -134,7 +224,16 @@ class GatewayState:
                 "ageSeconds": round(max(0.0, now - st.st_mtime), 1),
                 "lastTimestamp": self._last_ts.get(slug),
             }
-        return {"status": "ok", "cacheDir": str(self.cache_dir), "targets": targets}
+        allowed = self.get_allowed_slugs()
+        body: Dict[str, Any] = {
+            "status": "ok",
+            "hotReload": True,
+            "cacheDir": str(self.cache_dir),
+            "targets": targets,
+        }
+        if allowed is not None:
+            body["registeredSlugs"] = sorted(allowed)
+        return body
 
 
 def make_handler(state: GatewayState):
@@ -142,11 +241,15 @@ def make_handler(state: GatewayState):
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[gateway-push] {self.address_string()} - {fmt % args}\n")
 
-        def _send_json(self, status: int, body: Dict[str, Any]) -> None:
+        def _send_json(self, status: int, body: Dict[str, Any], close: bool = False) -> None:
             data = (json.dumps(body, ensure_ascii=False) + "\n").encode("utf-8")
+            if close:
+                self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            if close:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
 
@@ -167,7 +270,7 @@ def make_handler(state: GatewayState):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid target slug"})
                 return
 
-            if state.allowed_slugs is not None and slug not in state.allowed_slugs:
+            if not state.is_slug_allowed(slug):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unregistered target slug: {slug}"})
                 return
 
@@ -185,20 +288,11 @@ def make_handler(state: GatewayState):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty body"})
                 return
             if length > MAX_BODY_BYTES:
-                self.close_connection = True
-                data = (
-                    json.dumps(
-                        {"error": f"payload {length} bytes exceeds 2 MiB NeoServer limit"},
-                        ensure_ascii=False,
-                    )
-                    + "\n"
-                ).encode("utf-8")
-                self.send_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(data)
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"error": f"payload {length} bytes exceeds 2 MiB NeoServer limit"},
+                    close=True,
+                )
                 return
 
             raw = self.rfile.read(length)
@@ -207,18 +301,6 @@ def make_handler(state: GatewayState):
             self._send_json(status, result)
 
     return PushHandler
-
-
-def load_slugs_from_targets(targets_file: Path) -> set:
-    slugs = set()
-    for line in targets_file.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) >= 2 and parts[1].strip():
-            slugs.add(parts[1].strip())
-    return slugs
 
 
 def create_server(
@@ -230,12 +312,11 @@ def create_server(
     targets_file: Optional[Path] = None,
     reject_backwards_ts: bool = False,
 ) -> ThreadingHTTPServer:
-    allowed = load_slugs_from_targets(targets_file) if targets_file and targets_file.is_file() else None
     state = GatewayState(
         cache_dir=cache_dir,
         global_token=global_token,
         tokens_file=tokens_file,
-        allowed_slugs=allowed,
+        targets_file=targets_file,
         reject_backwards_ts=reject_backwards_ts,
     )
     return ThreadingHTTPServer((host, port), make_handler(state))
@@ -243,7 +324,7 @@ def create_server(
 
 def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="NeoServer Custom Metrics Gateway HTTP Push Receiver."
+        description="NeoServer Custom Metrics Gateway HTTP Push Receiver (Hot-Reload Enabled)."
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=9108, help="Listen port (default: 9108).")
@@ -260,12 +341,12 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument(
         "--tokens-file",
         default=None,
-        help="Optional per-target tokens file (slug<TAB>token per line).",
+        help="Optional per-target tokens file (slug<TAB>token per line, hot-reloaded).",
     )
     parser.add_argument(
         "--targets-file",
         default=None,
-        help="Optional targets.tsv to restrict allowed slugs.",
+        help="Optional targets.tsv to restrict allowed slugs (hot-reloaded).",
     )
     parser.add_argument(
         "--reject-backwards-ts",
@@ -288,7 +369,7 @@ def main(argv: Optional[list] = None) -> int:
         reject_backwards_ts=args.reject_backwards_ts,
     )
     sys.stderr.write(
-        f"[gateway-push] listening on http://{args.host}:{args.port} -> {args.cache_dir}\n"
+        f"[gateway-push] listening on http://{args.host}:{args.port} -> {args.cache_dir} (hot-reload enabled)\n"
     )
     try:
         srv.serve_forever()

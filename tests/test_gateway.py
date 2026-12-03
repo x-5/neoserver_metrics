@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for gateway router rendering and HTTP Push server."""
+"""End-to-end tests for dual-side hot-lookup gateway router and HTTP Push server."""
 
 import http.client
 import json
@@ -31,7 +31,7 @@ SAMPLE_PAYLOAD = {
 
 
 class TestGateway(unittest.TestCase):
-    def test_router_special_chars_and_anti_fallback(self):
+    def test_hot_lookup_router_special_chars_live_edits_and_safety(self):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             cache_dir = tdir / "targets"
@@ -39,8 +39,8 @@ class TestGateway(unittest.TestCase):
             targets_tsv = tdir / "targets.tsv"
             router_bin = tdir / "neoserver_metrics"
 
-            # Include spaces, single quotes, shell variables, globs, and CJK characters
-            name_tricky = "Office 'Main' Router $1 *"
+            # Include spaces, single quotes, backslash, $1, globs, and CJK characters
+            name_tricky = r"Office 'Main' \t Router $1 *"
             name_cjk = "家用 NAS 主机"
             targets_tsv.write_text(
                 f"# comment\n"
@@ -50,6 +50,7 @@ class TestGateway(unittest.TestCase):
             )
             (cache_dir / "office-router.json").write_text('{"router":true}\n', encoding="utf-8")
 
+            # Install router ONCE
             res = subprocess.run(
                 [
                     "dash",
@@ -66,9 +67,9 @@ class TestGateway(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
 
-            # Exact tricky name succeeds with pure stdout & silent stderr
+            # Exact tricky name (including literal \t) succeeds with pure stdout & silent stderr
             r_ok = subprocess.run([str(router_bin), name_tricky], capture_output=True, check=False)
-            self.assertEqual(r_ok.returncode, 0)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr.decode("utf-8", "replace"))
             self.assertEqual(r_ok.stdout, b'{"router":true}\n')
             self.assertEqual(r_ok.stderr, b"")
 
@@ -77,17 +78,37 @@ class TestGateway(unittest.TestCase):
             self.assertEqual(r_miss.returncode, 3)
             self.assertEqual(r_miss.stdout, b"")
 
-            # Unknown target MUST exit 2 and emit zero stdout (never fall back!)
-            r_unk = subprocess.run(
-                [str(router_bin), "Office 'Main' Router $1 other"],
-                capture_output=True,
-                check=False,
-            )
-            self.assertEqual(r_unk.returncode, 2)
-            self.assertEqual(r_unk.stdout, b"")
-            self.assertIn(b"Unknown metrics target", r_unk.stderr)
+            # Unknown target and empty name MUST exit 2 and emit zero stdout (never fall back!)
+            for unknown in ("Office 'Main' Router $1 other", ""):
+                r_unk = subprocess.run([str(router_bin), unknown], capture_output=True, check=False)
+                self.assertEqual(r_unk.returncode, 2)
+                self.assertEqual(r_unk.stdout, b"")
+                self.assertIn(b"Unknown metrics target", r_unk.stderr)
 
-            # Duplicate Server Name rejected at render time
+            # HOT-LOOKUP: Add a brand-new target to targets.tsv WITHOUT re-running render_router.sh!
+            (cache_dir / "live-node.json").write_text('{"live":true}\n', encoding="utf-8")
+            with targets_tsv.open("a", encoding="utf-8") as fh:
+                fh.write("Live Added Node\tlive-node\thttp_push\t-\thot\n")
+
+            r_live = subprocess.run([str(router_bin), "Live Added Node"], capture_output=True, check=False)
+            self.assertEqual(r_live.returncode, 0, r_live.stderr.decode("utf-8", "replace"))
+            self.assertEqual(r_live.stdout, b'{"live":true}\n')
+            self.assertEqual(r_live.stderr, b"")
+
+            # HOT-LOOKUP SAFETY 1: Hand-edited duplicate target name -> exit 5 (refuse ambiguous match)
+            with targets_tsv.open("a", encoding="utf-8") as fh:
+                fh.write("Live Added Node\tother-slug\thttp_push\t-\tdup\n")
+            r_dup_rt = subprocess.run([str(router_bin), "Live Added Node"], capture_output=True, check=False)
+            self.assertEqual(r_dup_rt.returncode, 5)
+            self.assertEqual(r_dup_rt.stdout, b"")
+
+            # HOT-LOOKUP SAFETY 2: Hand-edited path traversal slug -> exit 5
+            targets_tsv.write_text("Evil Target\t../../etc/passwd\thttp_push\t-\tn\n", encoding="utf-8")
+            r_evil = subprocess.run([str(router_bin), "Evil Target"], capture_output=True, check=False)
+            self.assertEqual(r_evil.returncode, 5)
+            self.assertEqual(r_evil.stdout, b"")
+
+            # Duplicate Server Name also rejected upfront at install/render time
             targets_dup = tdir / "dup.tsv"
             targets_dup.write_text(
                 "Same Name\tslug1\thttp_push\t-\tn\nSame Name\tslug2\thttp_push\t-\tn\n",
@@ -109,7 +130,7 @@ class TestGateway(unittest.TestCase):
             )
             self.assertNotEqual(r_dup.returncode, 0)
 
-    def test_http_push_server_auth_validation_and_atomic_publish(self):
+    def test_http_push_server_auth_validation_and_zero_restart_hot_reload(self):
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             cache_dir = tdir / "targets"
@@ -185,10 +206,46 @@ class TestGateway(unittest.TestCase):
                 finally:
                     conn.close()
 
-                # 5. /healthz returns target metadata
+                # 5. HOT-RELOAD ADD: Unregistered slug initially returns 404
+                req_unreg = urllib.request.Request(
+                    f"{base}/api/v1/metrics/new-nas",
+                    data=json.dumps(SAMPLE_PAYLOAD).encode("utf-8"),
+                    headers={"Authorization": "Bearer nas_tok_456", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx404:
+                    urllib.request.urlopen(req_unreg)
+                self.assertEqual(ctx404.exception.code, 404)
+                ctx404.exception.close()
+
+                # Update targets.tsv & tokens.tsv WITHOUT restarting the HTTP server!
+                targets_file.write_text(
+                    "Windows PC\twin-pc\thttp_push\t-\tn\nNew NAS\tnew-nas\thttp_push\t-\tn\n",
+                    encoding="utf-8",
+                )
+                tokens_file.write_text(
+                    "win-pc\tsecret_tok_123\nnew-nas\tnas_tok_456\n",
+                    encoding="utf-8",
+                )
+
+                # Same POST to new-nas now succeeds immediately (200 OK)!
+                with urllib.request.urlopen(req_unreg) as resp_hot:
+                    self.assertEqual(resp_hot.status, 200)
+                self.assertTrue((cache_dir / "new-nas.json").is_file())
+
+                # 6. HOT-RELOAD REVOCATION: Remove new-nas from targets.tsv -> immediately 404!
+                targets_file.write_text("Windows PC\twin-pc\thttp_push\t-\tn\n", encoding="utf-8")
+                with self.assertRaises(urllib.error.HTTPError) as ctx_rev:
+                    urllib.request.urlopen(req_unreg)
+                self.assertEqual(ctx_rev.exception.code, 404)
+                ctx_rev.exception.close()
+
+                # 7. /healthz reports hotReload & registeredSlugs
                 with urllib.request.urlopen(f"{base}/healthz") as hresp:
                     self.assertEqual(hresp.status, 200)
                     hdata = json.loads(hresp.read().decode("utf-8"))
+                    self.assertTrue(hdata["hotReload"])
+                    self.assertEqual(hdata["registeredSlugs"], ["win-pc"])
                     self.assertIn("win-pc", hdata["targets"])
             finally:
                 srv.shutdown()

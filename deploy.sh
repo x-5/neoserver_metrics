@@ -739,7 +739,58 @@ EOF
         chmod 0600 "$TOKENS_FILE"
     fi
 
-    # Append CLI targets if provided
+    upsert_target_atomic() {
+        _ut_name="$1"; _ut_slug="$2"; _ut_mode="$3"; _ut_ep="$4"; _ut_note="$5"
+        _ut_tmp="${TARGETS_FILE}.tmp.$$"
+        {
+            NSM_N="$_ut_name" NSM_S="$_ut_slug" awk -F'\t' '
+                BEGIN { n = ENVIRON["NSM_N"]; s = ENVIRON["NSM_S"] }
+                /^#/ || /^$/ { print; next }
+                $1 != n && $2 != s { print }
+            ' "$TARGETS_FILE"
+            printf '%s\t%s\t%s\t%s\t%s\n' "$_ut_name" "$_ut_slug" "$_ut_mode" "$_ut_ep" "$_ut_note"
+        } > "$_ut_tmp"
+        chmod 0644 "$_ut_tmp" 2>/dev/null || true
+        mv -f "$_ut_tmp" "$TARGETS_FILE"
+    }
+
+    upsert_token_atomic() {
+        _uk_slug="$1"; _uk_tok="$2"
+        _uk_tmp="${TOKENS_FILE}.tmp.$$"
+        {
+            NSM_S="$_uk_slug" awk -F'\t' '
+                BEGIN { s = ENVIRON["NSM_S"] }
+                /^#/ || /^$/ { print; next }
+                $1 != s { print }
+            ' "$TOKENS_FILE"
+            printf '%s\t%s\n' "$_uk_slug" "$_uk_tok"
+        } > "$_uk_tmp"
+        chmod 0600 "$_uk_tmp"
+        mv -f "$_uk_tmp" "$TOKENS_FILE"
+    }
+
+    delete_target_atomic() {
+        _dt_slug="$1"
+        _dt_tmp1="${TARGETS_FILE}.tmp.$$"
+        _dt_tmp2="${TOKENS_FILE}.tmp.$$"
+        NSM_S="$_dt_slug" awk -F'\t' '
+            BEGIN { s = ENVIRON["NSM_S"] }
+            /^#/ || /^$/ { print; next }
+            $2 != s { print }
+        ' "$TARGETS_FILE" > "$_dt_tmp1"
+        chmod 0644 "$_dt_tmp1" 2>/dev/null || true
+        mv -f "$_dt_tmp1" "$TARGETS_FILE"
+
+        NSM_S="$_dt_slug" awk -F'\t' '
+            BEGIN { s = ENVIRON["NSM_S"] }
+            /^#/ || /^$/ { print; next }
+            $1 != s { print }
+        ' "$TOKENS_FILE" > "$_dt_tmp2"
+        chmod 0600 "$_dt_tmp2"
+        mv -f "$_dt_tmp2" "$TOKENS_FILE"
+    }
+
+    # Append CLI targets atomically if provided
     if [ -n "$CLI_TARGETS" ]; then
         _old_ifs="$IFS"
         IFS='
@@ -752,19 +803,10 @@ EOF
             if [ -z "$_t_slug" ]; then _t_slug=$(slugify "$_t_name"); fi
             if [ -z "$_t_mode" ]; then _t_mode="http_push"; fi
             if [ -z "$_t_ep" ]; then _t_ep="-"; fi
-            # Remove existing entry with same slug or name before appending
-            if [ -f "$TARGETS_FILE" ]; then
-                awk -F'\t' -v n="$_t_name" -v s="$_t_slug" '
-                    /^#/ || /^$/ { print; next }
-                    $1 != n && $2 != s { print }
-                ' "$TARGETS_FILE" > "${TARGETS_FILE}.tmp" && mv -f "${TARGETS_FILE}.tmp" "$TARGETS_FILE"
-            fi
-            printf '%s\t%s\t%s\t%s\tcli\n' "$_t_name" "$_t_slug" "$_t_mode" "$_t_ep" >> "$TARGETS_FILE"
+            upsert_target_atomic "$_t_name" "$_t_slug" "$_t_mode" "$_t_ep" "cli"
             if [ "$_t_mode" = "http_push" ]; then
                 _tok=$(gen_token)
-                awk -F'\t' -v s="$_t_slug" '/^#/ || /^$/ { print; next } $1 != s { print }' "$TOKENS_FILE" > "${TOKENS_FILE}.tmp" && mv -f "${TOKENS_FILE}.tmp" "$TOKENS_FILE"
-                printf '%s\t%s\n' "$_t_slug" "$_tok" >> "$TOKENS_FILE"
-                chmod 0600 "$TOKENS_FILE"
+                upsert_token_atomic "$_t_slug" "$_tok"
             fi
         done
         IFS="$_old_ifs"
@@ -775,7 +817,7 @@ EOF
         while :; do
             printf '\n当前已注册网关目标 (%s):\n' "$TARGETS_FILE"
             awk -F'\t' '!/^#/ && NF>=3 { printf "  - Name=[%s]  slug=%s  mode=%s  endpoint=%s\n", $1, $2, $3, $4; c++ } END { if (!c) print "  (暂无目标)" }' "$TARGETS_FILE"
-            printf '\n目标管理操作: [a] 添加/更新目标  [d] 删除目标  [f] 完成并渲染网关路由\n'
+            printf '\n目标管理操作: [a] 添加/更新目标  [d] 删除目标  [f] 完成配置（双端热查表实时生效）\n'
             _act=$(prompt_val "选择 [a/d/f]" "f")
             case "$_act" in
                 a|A)
@@ -790,24 +832,20 @@ EOF
                         3) _tm="external"; _te="$TARGETS_CACHE_DIR/${_ts}.json" ;;
                         *) _tm="http_push"; _te="POST /api/v1/metrics/${_ts}"; ENABLE_PUSH_SERVER=1 ;;
                     esac
-                    awk -F'\t' -v n="$_tn" -v s="$_ts" '/^#/ || /^$/ { print; next } $1 != n && $2 != s { print }' "$TARGETS_FILE" > "${TARGETS_FILE}.tmp" && mv -f "${TARGETS_FILE}.tmp" "$TARGETS_FILE"
-                    printf '%s\t%s\t%s\t%s\tinteractive\n' "$_tn" "$_ts" "$_tm" "$_te" >> "$TARGETS_FILE"
+                    upsert_target_atomic "$_tn" "$_ts" "$_tm" "$_te" "interactive"
                     if [ "$_tm" = "http_push" ]; then
                         _tok=$(gen_token)
-                        awk -F'\t' -v s="$_ts" '/^#/ || /^$/ { print; next } $1 != s { print }' "$TOKENS_FILE" > "${TOKENS_FILE}.tmp" && mv -f "${TOKENS_FILE}.tmp" "$TOKENS_FILE"
-                        printf '%s\t%s\n' "$_ts" "$_tok" >> "$TOKENS_FILE"
-                        chmod 0600 "$TOKENS_FILE"
-                        ok "已添加 HTTP Push 目标 [$_tn] -> slug=$_ts, Bearer Token=$_tok"
+                        upsert_token_atomic "$_ts" "$_tok"
+                        ok "已添加 HTTP Push 目标 [$_tn] -> slug=$_ts, Bearer Token=$_tok（免重启实时生效）"
                     else
-                        ok "已添加目标 [$_tn] -> slug=$_ts (mode=$_tm)"
+                        ok "已添加目标 [$_tn] -> slug=$_ts (mode=$_tm，免重启实时生效)"
                     fi
                     ;;
                 d|D)
                     _del_s=$(prompt_val "输入要删除的目标 slug" "")
                     if [ -n "$_del_s" ]; then
-                        awk -F'\t' -v s="$_del_s" '/^#/ || /^$/ { print; next } $2 != s { print }' "$TARGETS_FILE" > "${TARGETS_FILE}.tmp" && mv -f "${TARGETS_FILE}.tmp" "$TARGETS_FILE"
-                        awk -F'\t' -v s="$_del_s" '/^#/ || /^$/ { print; next } $1 != s { print }' "$TOKENS_FILE" > "${TOKENS_FILE}.tmp" && mv -f "${TOKENS_FILE}.tmp" "$TOKENS_FILE"
-                        ok "已移除 slug=$_del_s"
+                        delete_target_atomic "$_del_s"
+                        ok "已移除 slug=$_del_s（免重启实时吊销）"
                     fi
                     ;;
                 f|F)
@@ -821,7 +859,7 @@ EOF
         fi
     fi
 
-    # Render gateway router script
+    # Install hot-lookup gateway router script (once installed, live-reads targets.tsv)
     CMD_TARGET="$BIN_DIR/neoserver_metrics"
     sh "$LIB_DIR/gateway/render_router.sh" \
         --targets "$TARGETS_FILE" \
@@ -830,7 +868,7 @@ EOF
         --max-age "$MAX_AGE" \
         --strict-max-age "$STRICT_MAX_AGE" \
         --log-file "$LOG_FILE"
-    ok "已生成网关路由命令: $CMD_TARGET"
+    ok "已安装双端热查表网关路由命令: $CMD_TARGET（后续增删目标无需重渲染、Push服务无需重启）"
 
     # Generate convenient helper commands for push server & ssh pull
     PUSH_RUNNER="$LIB_DIR/run-gateway-push.sh"

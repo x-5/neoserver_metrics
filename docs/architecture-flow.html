@@ -444,17 +444,17 @@
         cmd: '# 纯 POSIX 零依赖执行:\nsh collectors/collect_posix.sh -o /var/lib/neoserver-metrics/latest.json\n# Python3 增强引擎（含发版前 Schema 校验）:\npython3 collectors/collect_python.py -o /var/lib/neoserver-metrics/latest.json --validate'
       },
       router_gw: {
-        title: '网关路由分发器 (case "$1" 精确匹配)',
+        title: '网关热查表路由 (ENVIRON + awk 实时查表)',
         layer: '网关路由层',
-        desc: '由 gateway/render_router.sh 根据 targets.tsv 自动生成静态 POSIX 单引号转义分发脚本。在 NeoServer 中为多台目标机填同一网关地址与各自唯一 Name。',
+        desc: '由 gateway/render_router.sh 一次性安装的固定 POSIX 路由脚本，每次调用实时读取 targets.tsv，增删目标无需重新渲染 neoserver_metrics。',
         rules: [
-          '按 $1（Server Name）精确匹配（含大小写、空格、引号、中文），严禁 eval 防命令注入',
-          '未知 Name 必须输出 stderr 并 exit 2，严禁回退网关本机指标（杜绝静默串机）',
+          '通过 ENVIRON["NSM_TARGET"] + awk -F"\\t" 逐字节精确匹配 $1（免疫空格、引号、反斜杠、中文与 eval 注入）',
+          '运行时自动拦截重名条目或非法 slug 路径穿越 (exit 5)，未知 Name 必返 exit 2 严禁回退本机',
           'JSON 内部 hostname 字段仅作 UI 展示，不参与网关路由',
           '能力边界：仅仪表盘指标走路由；Terminal / SFTP / Containers / Process / vnStat 仍连网关本机'
         ],
         files: ['gateway/render_router.sh', 'deploy.sh'],
-        cmd: 'sh gateway/render_router.sh \\\n  --targets /etc/neoserver-metrics/targets.tsv \\\n  --cache-dir /var/lib/neoserver-metrics/targets \\\n  --output /usr/local/bin/neoserver_metrics'
+        cmd: '# 一次安装热查表路由（此后改 targets.tsv 即时生效，免重渲染）:\nsh gateway/render_router.sh \\\n  --targets /etc/neoserver-metrics/targets.tsv \\\n  --cache-dir /var/lib/neoserver-metrics/targets \\\n  --output /usr/local/bin/neoserver_metrics'
       },
       cache_gw: {
         title: '多目标隔离缓存池 (targets/<slug>.json)',
@@ -466,7 +466,7 @@
           '缺失缓存返回 exit 3，方便运维区分“未知目标 (exit 2)”与“尚未收到样本 (exit 3)”'
         ],
         files: ['validator/validate_metrics.py', 'gateway/gateway_push_server.py'],
-        cmd: '# 健康检查接口查看所有目标缓存年龄与体积:\ncurl -s http://127.0.0.1:9108/healthz | jq .'
+        cmd: '# 健康检查接口查看所有目标缓存年龄与热加载白名单:\ncurl -s http://127.0.0.1:9108/healthz | jq .'
       },
       ingest_pull: {
         title: '网关汇聚通道 A：无代理 SSH Pull',
@@ -481,11 +481,11 @@
         cmd: 'sh gateway/gateway_ssh_pull.sh \\\n  --targets /etc/neoserver-metrics/targets.tsv \\\n  --cache-dir /var/lib/neoserver-metrics/targets \\\n  --collector collectors/collect_posix.sh \\\n  --validator validator/validate_metrics.py'
       },
       ingest_push: {
-        title: '网关汇聚通道 B：HTTP Push + Windows / SNMP / API',
+        title: '网关汇聚通道 B：HTTP Push (mtime 热加载)',
         layer: '异构主动推送',
-        desc: '网关运行轻量 Python3 HTTP Push 接收端，接受 Windows PowerShell、NAS、容器或 SNMP/Prometheus 转换脚本推送的 JSON v1 样本。',
+        desc: '网关运行轻量 Python3 HTTP Push 接收端，按 (inode, mtime_ns, size) 自动热加载 targets.tsv 与 tokens.tsv，增删主机或吊销 Token 零重启即时生效。',
         rules: [
-          '强制 Authorization: Bearer <per-target-token> 恒定时间比对鉴权',
+          '强制 Authorization: Bearer <per-target-token> 恒定时间比对鉴权，删行即吊销免重启',
           '拒绝超过 2 MiB 的请求 (HTTP 413) 与任何违反 Schema v1 的样本 (HTTP 422)',
           '默认监听 127.0.0.1:9108，公网/跨网段推送建议前置 TLS 反向代理 (Nginx/Caddy)'
         ],
@@ -555,7 +555,7 @@
           '<marker id="arrg2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="var(--chart-3)"/></marker></defs>' +
           // Gateway Zone
           '<rect x="218" y="14" width="298" height="412" rx="14" fill="none" stroke="var(--border)" stroke-dasharray="6 4"/>' +
-          '<text x="232" y="34" fill="var(--muted-foreground)" font-size="12" font-weight="600">SSH 网关机 (POSIX Shell + 路由表)</text>' +
+          '<text x="232" y="34" fill="var(--muted-foreground)" font-size="12" font-weight="600">SSH 网关机 (双端热查表 · 零重启)</text>' +
           // Fleet Zone
           '<rect x="534" y="14" width="214" height="412" rx="14" fill="none" stroke="var(--border)" stroke-dasharray="6 4"/>' +
           '<text x="548" y="34" fill="var(--muted-foreground)" font-size="12" font-weight="600">受控异构目标集群</text>' +
@@ -576,10 +576,10 @@
           // Nodes
           box('app', 14, 58, 178, 72, 'NeoServer 多条目', '同网关IP · 不同 Name', 'var(--chart-1)') +
           box('ssh', 234, 58, 264, 72, '网关 SSH + Startup Script', '统一 SSH 入口 (无 exit)', 'var(--chart-2)') +
-          box('router_gw', 234, 170, 264, 74, '网关路由 neoserver_metrics', 'case "$1" 单引号精确匹配', 'var(--primary)') +
+          box('router_gw', 234, 170, 264, 74, '热查表 neoserver_metrics', '实时查 targets.tsv · 免重渲染', 'var(--primary)') +
           box('cache_gw', 234, 288, 264, 70, '多目标原子缓存池', 'targets/<slug>.json', 'var(--chart-3)') +
           box('ingest_pull', 550, 74, 184, 96, 'SSH Pull 汇聚', 'OpenWrt / 内网 Linux', 'var(--chart-3)') +
-          box('ingest_push', 550, 224, 184, 110, 'HTTP Push / API', 'Windows / NAS / SNMP', 'var(--chart-4)') +
+          box('ingest_push', 550, 224, 184, 110, 'HTTP Push (热加载)', 'Windows / NAS / 免重启', 'var(--chart-4)') +
           '</svg>';
       }
       wrap.innerHTML = svg;

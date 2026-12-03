@@ -11,7 +11,7 @@
 | 维度 | 官方规则 | 本方案落地保障 |
 | :--- | :--- | :--- |
 | **命令发现** | SSH 用户 `PATH` 中的 `neoserver_metrics` 可执行文件，或由 **Startup Script** 定义的同名函数 | 支持三种安装形态：系统全局 `PATH`、用户态 `PATH`+Startup Script、纯 Startup Script 函数 |
-| **参数传递** | `$1` 为 NeoServer 中填写的服务器 **Name**（非主机名或 IP）；含空格/引号/中文/元字符时原样作为单参数 | 网关路由由 `gateway/render_router.sh` 生成静态 POSIX 单引号转义 `case "$1"`，严禁 `eval` |
+| **参数传递** | `$1` 为 NeoServer 中填写的服务器 **Name**（非主机名或 IP）；含空格/引号/中文/元字符时原样作为单参数 | 网关路由由 `gateway/render_router.sh` 安装固定 POSIX 热查表脚本（`ENVIRON` + `awk -F'\t'` 实时查 `targets.tsv`，严禁 `eval`，增删目标零重渲染） |
 | **输出契约** | `stdout` 仅输出单个 UTF-8 JSON 对象，≤ 2 MiB；诊断信息仅写 `stderr` 或独立日志 | 读取器仅做 `exec cat`，正常路径 `stderr` 亦保持 0 字节（防 SSH 合并流污染 JSON） |
 | **退出码与回退** | `0` 成功；命令不存在→内置采集；命令存在但非零/解析失败/Schema 违例→**UI 报错且绝不回退** | 发版前经 `validator/validate_metrics.py` 强门禁校验，脏样本不覆盖健康缓存 |
 | **首次刷新准确度** | CPU/网速直接按 JSON 给定值渲染，不与前一样本做差 | 双引擎采集器冷启动自动执行短窗双快照差分，首次刷新即准确 |
@@ -118,10 +118,15 @@ sudo sh dist/neoserver-metrics-deploy.sh --non-interactive \
      ```
 3. **External / SNMP / 监控 API 适配**：外部脚本转换生成符合 JSON v1 的文档后，写入同目录 `.tmp` 文件并 `mv -f` 覆盖 `/var/lib/neoserver-metrics/targets/<slug>.json`。
 
-### 3.3 NeoServer App 侧配置
+### 3.3 NeoServer App 侧配置与零重启动态增删
 为每台受控目标在 NeoServer 中**分别新增一个服务器条目**：
 - **Host / Port / Username / Auth**：全部填写**同一台 SSH 网关**的凭据；
-- **Name**：精确填写注册表 `targets.tsv` 中对应的 `server_name`（**严格区分大小写与空格**）。若后续在 App 中改名，必须同步更新 `targets.tsv` 并重新渲染路由。
+- **Name**：精确填写注册表 `targets.tsv` 中对应的 `server_name`（**严格区分大小写与空格**）。
+
+**双端热查表特性（免提前规划数量、免重启）**：
+- **SSH 路由端**：安装好的 `neoserver_metrics` 在每次调用时实时读取 `targets.tsv`（支持运行时重名与非法 `slug` 防护），新增/改名/移除主机**无需重新渲染 `neoserver_metrics`**。
+- **HTTP Push 端**：`gateway_push_server.py` 按 `(inode, mtime_ns, size)` 自动热加载 `targets.tsv` 与 `tokens.tsv`，新增目标或吊销 Token **无需重启 Push 服务**。
+- 如后续在 App 中改名或新增主机，随时运行 `sh deploy.sh`（或 `--mode gateway --add-target ...`）原子更新注册表即可实时生效。
 
 ---
 

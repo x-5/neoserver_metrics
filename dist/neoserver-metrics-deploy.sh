@@ -2700,14 +2700,21 @@ chmod 0755 "$_NSM_STAGE/validator/validate_metrics.py"
 mkdir -p "$_NSM_STAGE/gateway"
 cat > "$_NSM_STAGE/gateway/render_router.sh" <<'__NSM_EMBED_EOF_gateway_render_router_sh__'
 #!/bin/sh
-# Render a safe, POSIX-compliant NeoServer gateway router script from targets.tsv.
+# Render a safe, POSIX-compliant NeoServer gateway router script.
+#
+# Default mode (hot-lookup / dynamic):
+#   Installs a fixed `neoserver_metrics` POSIX script that reads `targets.tsv`
+#   at runtime via `ENVIRON` + `awk -F'\t'`. Adding, renaming, or removing
+#   targets in `targets.tsv` takes effect IMMEDIATELY with zero re-render.
 #
 # targets.tsv format (TAB-separated, lines starting with # or empty lines ignored):
 #   server_name<TAB>slug<TAB>mode<TAB>endpoint<TAB>notes
 #
 # Security guarantees:
-# - Literal single-quote escaping in `case "$1"` (no eval, no globbing, no expansion)
-# - Duplicate Server Names are rejected at render time
+# - Exact byte-for-byte literal match via ENVIRON["NSM_TARGET"] (no eval,
+#   no regex, no backslash unescaping, immune to quotes/spaces/$/globs/CJK)
+# - Duplicate Server Names are rejected at install time AND at runtime (exit 5)
+# - Unsafe slugs (path traversal / invalid chars) rejected at install & runtime (exit 5)
 # - Unknown Server Names ALWAYS exit 2 (never fall back to gateway host metrics)
 # - Missing target cache exits 3
 
@@ -2719,6 +2726,7 @@ OUTPUT_FILE=""
 MAX_AGE_SECONDS="${MAX_AGE_SECONDS:-300}"
 STRICT_MAX_AGE="${STRICT_MAX_AGE:-0}"
 LOG_FILE="${LOG_FILE:-}"
+STATIC_MODE=0
 
 usage() {
     cat >&2 <<'EOF'
@@ -2729,6 +2737,7 @@ Usage: render_router.sh --targets FILE --output FILE [options]
   --max-age SECONDS        Staleness warning/strict threshold in seconds (default: 300; 0 disables)
   --strict-max-age 0|1     If 1, exit 4 when sample is older than max-age (default: 0)
   --log-file FILE          Optional log file for staleness warnings (never stdout!)
+  --static                 Optional: bake static `case "$1"` rules instead of runtime hot-lookup
 EOF
 }
 
@@ -2740,6 +2749,7 @@ while [ $# -gt 0 ]; do
         --max-age) MAX_AGE_SECONDS="$2"; shift 2 ;;
         --strict-max-age) STRICT_MAX_AGE="$2"; shift 2 ;;
         --log-file) LOG_FILE="$2"; shift 2 ;;
+        --static) STATIC_MODE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'Unknown option: %s\n' "$1" >&2; usage; exit 2 ;;
     esac
@@ -2755,7 +2765,6 @@ if [ -z "$OUTPUT_FILE" ]; then
 fi
 
 sh_quote() {
-    # Wrap literal string in POSIX single quotes, escaping internal single quotes.
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
@@ -2769,12 +2778,46 @@ trap cleanup EXIT HUP INT TERM
 mkdir -p "$(dirname "$OUTPUT_FILE")"
 : > "$SEEN_NAMES_FILE"
 
+# Always validate targets.tsv upfront so errors are caught immediately
+LINE_NO=0
+ROUTE_COUNT=0
+while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+    LINE_NO=$((LINE_NO + 1))
+    line=$(printf '%s' "$raw_line" | tr -d '\r')
+    case "$line" in
+        ''|'#'*) continue ;;
+    esac
+
+    sname=$(printf '%s' "$line" | awk -F'\t' '{print $1}')
+    slug=$(printf '%s' "$line" | awk -F'\t' '{print $2}')
+
+    if [ -z "$sname" ] || [ -z "$slug" ]; then
+        printf 'Invalid entry at %s:%d (missing server_name or slug)\n' "$TARGETS_FILE" "$LINE_NO" >&2
+        exit 1
+    fi
+
+    case "$slug" in
+        *[!a-zA-Z0-9._-]*|.*|*/*)
+            printf 'Unsafe slug %s at %s:%d (allowed: [a-zA-Z0-9._-], no leading dot)\n' "$slug" "$TARGETS_FILE" "$LINE_NO" >&2
+            exit 1 ;;
+    esac
+
+    if grep -Fqx -- "$sname" "$SEEN_NAMES_FILE" 2>/dev/null; then
+        printf 'Duplicate Server Name "%s" at %s:%d (names must be unique per gateway)\n' "$sname" "$TARGETS_FILE" "$LINE_NO" >&2
+        exit 1
+    fi
+    printf '%s\n' "$sname" >> "$SEEN_NAMES_FILE"
+    ROUTE_COUNT=$((ROUTE_COUNT + 1))
+done < "$TARGETS_FILE"
+
+Q_TARGETS_FILE=$(sh_quote "$TARGETS_FILE")
 Q_CACHE_DIR=$(sh_quote "$CACHE_DIR")
 Q_LOG_FILE=$(sh_quote "$LOG_FILE")
 
-cat > "$TMP_OUT" <<EOF
+if [ "$STATIC_MODE" = "1" ]; then
+    cat > "$TMP_OUT" <<EOF
 #!/bin/sh
-# Auto-generated NeoServer Custom Metrics Gateway Router
+# Auto-generated NeoServer Custom Metrics Gateway Router (Static Case Mode)
 # Registry: $TARGETS_FILE
 # DO NOT fallback to gateway host metrics on unknown server names.
 
@@ -2790,54 +2833,94 @@ TARGET_SLUG=""
 
 case "\$SERVER_NAME" in
 EOF
-
-TAB=$(printf '\t')
-LINE_NO=0
-ROUTE_COUNT=0
-
-while IFS= read -r raw_line || [ -n "$raw_line" ]; do
-    LINE_NO=$((LINE_NO + 1))
-    # Strip trailing CR if edited on Windows
-    line=$(printf '%s' "$raw_line" | tr -d '\r')
-    case "$line" in
-        ''|'#'*) continue ;;
-    esac
-
-    # Split strictly by TAB
-    sname=$(printf '%s' "$line" | awk -F'\t' '{print $1}')
-    slug=$(printf '%s' "$line" | awk -F'\t' '{print $2}')
-
-    if [ -z "$sname" ] || [ -z "$slug" ]; then
-        printf 'Invalid entry at %s:%d (missing server_name or slug)\n' "$TARGETS_FILE" "$LINE_NO" >&2
-        exit 1
-    fi
-
-    # Validate slug charset (safe filename only)
-    case "$slug" in
-        *[!a-zA-Z0-9._-]*|.*|*/*)
-            printf 'Unsafe slug %s at %s:%d (allowed: [a-zA-Z0-9._-], no leading dot)\n' "$slug" "$TARGETS_FILE" "$LINE_NO" >&2
-            exit 1 ;;
-    esac
-
-    # Enforce unique NeoServer Server Names per gateway
-    if grep -Fqx -- "$sname" "$SEEN_NAMES_FILE" 2>/dev/null; then
-        printf 'Duplicate Server Name "%s" at %s:%d (names must be unique per gateway)\n' "$sname" "$TARGETS_FILE" "$LINE_NO" >&2
-        exit 1
-    fi
-    printf '%s\n' "$sname" >> "$SEEN_NAMES_FILE"
-
-    Q_NAME=$(sh_quote "$sname")
-    Q_SLUG=$(sh_quote "$slug")
-    printf '    %s) TARGET_SLUG=%s ;;\n' "$Q_NAME" "$Q_SLUG" >> "$TMP_OUT"
-    ROUTE_COUNT=$((ROUTE_COUNT + 1))
-done < "$TARGETS_FILE"
-
-cat >> "$TMP_OUT" <<'EOF'
+    while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+        line=$(printf '%s' "$raw_line" | tr -d '\r')
+        case "$line" in
+            ''|'#'*) continue ;;
+        esac
+        sname=$(printf '%s' "$line" | awk -F'\t' '{print $1}')
+        slug=$(printf '%s' "$line" | awk -F'\t' '{print $2}')
+        printf '    %s) TARGET_SLUG=%s ;;\n' "$(sh_quote "$sname")" "$(sh_quote "$slug")" >> "$TMP_OUT"
+    done < "$TARGETS_FILE"
+    cat >> "$TMP_OUT" <<'EOF'
     *)
         printf '%s\n' "Unknown metrics target: $SERVER_NAME" >&2
         exit 2
         ;;
 esac
+EOF
+else
+    # Default: Hot-Lookup Runtime Router (zero re-render on targets.tsv edits!)
+    cat > "$TMP_OUT" <<EOF
+#!/bin/sh
+# NeoServer Custom Metrics Gateway Router (Hot-Lookup Mode)
+# Reads $TARGETS_FILE live on every invocation — no re-render needed when targets change.
+# DO NOT fallback to gateway host metrics on unknown server names.
+
+set -eu
+
+TARGETS_FILE=$Q_TARGETS_FILE
+CACHE_DIR=$Q_CACHE_DIR
+MAX_AGE_SECONDS=$MAX_AGE_SECONDS
+STRICT_MAX_AGE=$STRICT_MAX_AGE
+LOG_FILE=$Q_LOG_FILE
+
+SERVER_NAME="\${1-}"
+
+if [ ! -r "\$TARGETS_FILE" ]; then
+    printf '%s\n' "Gateway targets registry unreadable: \$TARGETS_FILE" >&2
+    exit 5
+fi
+
+if [ -z "\$SERVER_NAME" ]; then
+    printf '%s\n' "Unknown metrics target: (empty)" >&2
+    exit 2
+fi
+
+# Literal byte-for-byte lookup via ENVIRON (immune to backslash escapes, quotes, globs, and eval)
+TARGET_SLUG=\$(NSM_TARGET="\$SERVER_NAME" awk -F'\t' '
+BEGIN {
+    want = ENVIRON["NSM_TARGET"]
+    found = ""
+    matches = 0
+}
+{
+    sub(/\r\$/, "")
+    if (\$0 == "" || substr(\$0, 1, 1) == "#") next
+    if (\$1 == want) {
+        matches++
+        found = \$2
+    }
+}
+END {
+    if (matches == 1) {
+        print found
+    } else if (matches > 1) {
+        print "__NSM_DUP__"
+    }
+}' "\$TARGETS_FILE")
+
+if [ "\$TARGET_SLUG" = "__NSM_DUP__" ]; then
+    printf '%s\n' "Duplicate metrics target in registry: \$SERVER_NAME" >&2
+    exit 5
+fi
+
+if [ -z "\$TARGET_SLUG" ]; then
+    printf '%s\n' "Unknown metrics target: \$SERVER_NAME" >&2
+    exit 2
+fi
+
+# Reject unsafe slugs (prevent path traversal even if targets.tsv was edited manually)
+case "\$TARGET_SLUG" in
+    *[!a-zA-Z0-9._-]*|.*|*/*)
+        printf '%s\n' "Unsafe slug for metrics target: \$SERVER_NAME" >&2
+        exit 5
+        ;;
+esac
+EOF
+fi
+
+cat >> "$TMP_OUT" <<'EOF'
 
 TARGET_FILE="$CACHE_DIR/${TARGET_SLUG}.json"
 
@@ -2848,7 +2931,6 @@ fi
 
 if [ "$MAX_AGE_SECONDS" -gt 0 ] 2>/dev/null; then
     NOW_EPOCH=$(date +%s 2>/dev/null || echo 0)
-    # Portable file mtime check via awk/stat/python fallback without polluting stdout
     FILE_MTIME=$(stat -c %Y "$TARGET_FILE" 2>/dev/null || stat -f %m "$TARGET_FILE" 2>/dev/null || echo 0)
     if [ "$NOW_EPOCH" -gt 0 ] && [ "$FILE_MTIME" -gt 0 ]; then
         AGE=$((NOW_EPOCH - FILE_MTIME))
@@ -2869,7 +2951,11 @@ EOF
 
 chmod 0755 "$TMP_OUT"
 mv -f "$TMP_OUT" "$OUTPUT_FILE"
-printf 'Rendered gateway router (%d targets) -> %s\n' "$ROUTE_COUNT" "$OUTPUT_FILE" >&2
+if [ "$STATIC_MODE" = "1" ]; then
+    printf 'Rendered static gateway router (%d targets) -> %s\n' "$ROUTE_COUNT" "$OUTPUT_FILE" >&2
+else
+    printf 'Installed hot-lookup gateway router (%d registered targets in %s) -> %s\n' "$ROUTE_COUNT" "$TARGETS_FILE" "$OUTPUT_FILE" >&2
+fi
 
 __NSM_EMBED_EOF_gateway_render_router_sh__
 chmod 0755 "$_NSM_STAGE/gateway/render_router.sh"
@@ -2884,8 +2970,12 @@ Accepts metrics pushed by Windows hosts, NAS devices, IoT/routers, or custom age
     Authorization: Bearer <token>
     Content-Type: application/json
 
-Validates every payload against NeoServer Custom Metrics JSON v1 BEFORE atomically
-replacing <cache_dir>/<slug>.json. Never overwrites a healthy cache with invalid data.
+Key guarantees:
+- Hot-reloads BOTH targets.tsv (slug allowlist) and tokens.tsv (per-target Bearer
+  tokens) automatically whenever file mtime_ns or size changes — ZERO restarts needed
+  when adding, renaming, or revoking targets.
+- Validates every payload against NeoServer Custom Metrics JSON v1 BEFORE atomically
+  replacing <cache_dir>/<slug>.json. Never overwrites a healthy cache with invalid data.
 """
 
 from __future__ import annotations
@@ -2902,7 +2992,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set, Tuple
 
 # Ensure sibling validator module is importable
 _ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -2916,39 +3006,109 @@ SLUG_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
 MAX_BODY_BYTES = validate_metrics.MAX_PAYLOAD_BYTES
 
 
+def _file_sig(path: Path) -> Optional[Tuple[int, int, int]]:
+    """Return (inode, mtime_ns, size) signature for reliable hot-reload detection."""
+    try:
+        st = path.stat()
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def load_slugs_from_targets(targets_file: Path) -> Set[str]:
+    slugs: Set[str] = set()
+    try:
+        for line in targets_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1].strip():
+                slugs.add(parts[1].strip())
+    except OSError:
+        pass
+    return slugs
+
+
+def load_tokens_file(tokens_file: Path) -> Dict[str, str]:
+    tokens: Dict[str, str] = {}
+    try:
+        for line in tokens_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t") if "\t" in line else line.split(":", 1)
+            if len(parts) >= 2:
+                slug = parts[0].strip()
+                tok = parts[1].strip()
+                if slug and tok:
+                    tokens[slug] = tok
+    except OSError:
+        pass
+    return tokens
+
+
 class GatewayState:
     def __init__(
         self,
         cache_dir: Path,
         global_token: Optional[str],
         tokens_file: Optional[Path],
-        allowed_slugs: Optional[set],
+        targets_file: Optional[Path] = None,
         reject_backwards_ts: bool = False,
     ) -> None:
         self.cache_dir = cache_dir
         self.global_token = global_token
         self.tokens_file = tokens_file
-        self.allowed_slugs = allowed_slugs
+        self.targets_file = targets_file
         self.reject_backwards_ts = reject_backwards_ts
         self._lock = threading.Lock()
+        self._config_lock = threading.Lock()
         self._last_ts: Dict[str, float] = {}
+
+        # Hot-reload caches keyed by (inode, mtime_ns, size)
+        self._targets_sig: Optional[Tuple[int, int, int]] = None
+        self._targets_slugs: Set[str] = set()
+        self._tokens_sig: Optional[Tuple[int, int, int]] = None
+        self._tokens_map: Dict[str, str] = {}
+
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
-    def _load_per_target_tokens(self) -> Dict[str, str]:
-        if not self.tokens_file or not self.tokens_file.is_file():
+    def get_allowed_slugs(self) -> Optional[Set[str]]:
+        """Hot-reload allowed slugs from targets_file whenever inode/mtime_ns/size changes."""
+        if not self.targets_file:
+            return None
+        with self._config_lock:
+            sig = _file_sig(self.targets_file)
+            if sig is None:
+                self._targets_sig = None
+                self._targets_slugs = set()
+                return set()
+            if sig != self._targets_sig:
+                self._targets_slugs = load_slugs_from_targets(self.targets_file)
+                self._targets_sig = sig
+            return set(self._targets_slugs)
+
+    def _get_per_target_tokens(self) -> Dict[str, str]:
+        """Hot-reload per-target tokens from tokens_file whenever inode/mtime_ns/size changes."""
+        if not self.tokens_file:
             return {}
-        tokens: Dict[str, str] = {}
-        try:
-            for line in self.tokens_file.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split("\t") if "\t" in line else line.split(":", 1)
-                if len(parts) >= 2:
-                    tokens[parts[0].strip()] = parts[1].strip()
-        except OSError:
-            pass
-        return tokens
+        with self._config_lock:
+            sig = _file_sig(self.tokens_file)
+            if sig is None:
+                self._tokens_sig = None
+                self._tokens_map = {}
+                return {}
+            if sig != self._tokens_sig:
+                self._tokens_map = load_tokens_file(self.tokens_file)
+                self._tokens_sig = sig
+            return dict(self._tokens_map)
+
+    def is_slug_allowed(self, slug: str) -> bool:
+        allowed = self.get_allowed_slugs()
+        if allowed is None:
+            return True
+        return slug in allowed
 
     def is_authorized(self, slug: str, auth_header: Optional[str]) -> bool:
         if not auth_header or not auth_header.startswith("Bearer "):
@@ -2956,7 +3116,7 @@ class GatewayState:
         presented = auth_header[7:].strip()
         if not presented:
             return False
-        per_target = self._load_per_target_tokens()
+        per_target = self._get_per_target_tokens()
         if slug in per_target:
             return hmac.compare_digest(presented, per_target[slug])
         if self.global_token:
@@ -2968,7 +3128,12 @@ class GatewayState:
             prev_ts = self._last_ts.get(slug)
             ok, errors, warnings = validate_metrics.validate_bytes(raw, prev_timestamp=prev_ts)
             if not ok:
-                return {"ok": False, "status": HTTPStatus.UNPROCESSABLE_ENTITY, "errors": errors, "warnings": warnings}
+                return {
+                    "ok": False,
+                    "status": HTTPStatus.UNPROCESSABLE_ENTITY,
+                    "errors": errors,
+                    "warnings": warnings,
+                }
 
             parsed = json.loads(raw.decode("utf-8"))
             ts = float(parsed["timestamp"])
@@ -2996,10 +3161,21 @@ class GatewayState:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
-                return {"ok": False, "status": HTTPStatus.INTERNAL_SERVER_ERROR, "errors": [str(exc)], "warnings": []}
+                return {
+                    "ok": False,
+                    "status": HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "errors": [str(exc)],
+                    "warnings": [],
+                }
 
             self._last_ts[slug] = ts
-            return {"ok": True, "status": HTTPStatus.OK, "bytes": len(raw), "timestamp": ts, "warnings": warnings}
+            return {
+                "ok": True,
+                "status": HTTPStatus.OK,
+                "bytes": len(raw),
+                "timestamp": ts,
+                "warnings": warnings,
+            }
 
     def health(self) -> Dict[str, Any]:
         now = time.time()
@@ -3012,7 +3188,16 @@ class GatewayState:
                 "ageSeconds": round(max(0.0, now - st.st_mtime), 1),
                 "lastTimestamp": self._last_ts.get(slug),
             }
-        return {"status": "ok", "cacheDir": str(self.cache_dir), "targets": targets}
+        allowed = self.get_allowed_slugs()
+        body: Dict[str, Any] = {
+            "status": "ok",
+            "hotReload": True,
+            "cacheDir": str(self.cache_dir),
+            "targets": targets,
+        }
+        if allowed is not None:
+            body["registeredSlugs"] = sorted(allowed)
+        return body
 
 
 def make_handler(state: GatewayState):
@@ -3020,11 +3205,15 @@ def make_handler(state: GatewayState):
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[gateway-push] {self.address_string()} - {fmt % args}\n")
 
-        def _send_json(self, status: int, body: Dict[str, Any]) -> None:
+        def _send_json(self, status: int, body: Dict[str, Any], close: bool = False) -> None:
             data = (json.dumps(body, ensure_ascii=False) + "\n").encode("utf-8")
+            if close:
+                self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            if close:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
 
@@ -3045,7 +3234,7 @@ def make_handler(state: GatewayState):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid target slug"})
                 return
 
-            if state.allowed_slugs is not None and slug not in state.allowed_slugs:
+            if not state.is_slug_allowed(slug):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unregistered target slug: {slug}"})
                 return
 
@@ -3063,20 +3252,11 @@ def make_handler(state: GatewayState):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "empty body"})
                 return
             if length > MAX_BODY_BYTES:
-                self.close_connection = True
-                data = (
-                    json.dumps(
-                        {"error": f"payload {length} bytes exceeds 2 MiB NeoServer limit"},
-                        ensure_ascii=False,
-                    )
-                    + "\n"
-                ).encode("utf-8")
-                self.send_response(HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.wfile.write(data)
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"error": f"payload {length} bytes exceeds 2 MiB NeoServer limit"},
+                    close=True,
+                )
                 return
 
             raw = self.rfile.read(length)
@@ -3085,18 +3265,6 @@ def make_handler(state: GatewayState):
             self._send_json(status, result)
 
     return PushHandler
-
-
-def load_slugs_from_targets(targets_file: Path) -> set:
-    slugs = set()
-    for line in targets_file.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) >= 2 and parts[1].strip():
-            slugs.add(parts[1].strip())
-    return slugs
 
 
 def create_server(
@@ -3108,12 +3276,11 @@ def create_server(
     targets_file: Optional[Path] = None,
     reject_backwards_ts: bool = False,
 ) -> ThreadingHTTPServer:
-    allowed = load_slugs_from_targets(targets_file) if targets_file and targets_file.is_file() else None
     state = GatewayState(
         cache_dir=cache_dir,
         global_token=global_token,
         tokens_file=tokens_file,
-        allowed_slugs=allowed,
+        targets_file=targets_file,
         reject_backwards_ts=reject_backwards_ts,
     )
     return ThreadingHTTPServer((host, port), make_handler(state))
@@ -3121,7 +3288,7 @@ def create_server(
 
 def main(argv: Optional[list] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="NeoServer Custom Metrics Gateway HTTP Push Receiver."
+        description="NeoServer Custom Metrics Gateway HTTP Push Receiver (Hot-Reload Enabled)."
     )
     parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=9108, help="Listen port (default: 9108).")
@@ -3138,12 +3305,12 @@ def main(argv: Optional[list] = None) -> int:
     parser.add_argument(
         "--tokens-file",
         default=None,
-        help="Optional per-target tokens file (slug<TAB>token per line).",
+        help="Optional per-target tokens file (slug<TAB>token per line, hot-reloaded).",
     )
     parser.add_argument(
         "--targets-file",
         default=None,
-        help="Optional targets.tsv to restrict allowed slugs.",
+        help="Optional targets.tsv to restrict allowed slugs (hot-reloaded).",
     )
     parser.add_argument(
         "--reject-backwards-ts",
@@ -3166,7 +3333,7 @@ def main(argv: Optional[list] = None) -> int:
         reject_backwards_ts=args.reject_backwards_ts,
     )
     sys.stderr.write(
-        f"[gateway-push] listening on http://{args.host}:{args.port} -> {args.cache_dir}\n"
+        f"[gateway-push] listening on http://{args.host}:{args.port} -> {args.cache_dir} (hot-reload enabled)\n"
     )
     try:
         srv.serve_forever()
@@ -4170,7 +4337,58 @@ EOF
         chmod 0600 "$TOKENS_FILE"
     fi
 
-    # Append CLI targets if provided
+    upsert_target_atomic() {
+        _ut_name="$1"; _ut_slug="$2"; _ut_mode="$3"; _ut_ep="$4"; _ut_note="$5"
+        _ut_tmp="${TARGETS_FILE}.tmp.$$"
+        {
+            NSM_N="$_ut_name" NSM_S="$_ut_slug" awk -F'\t' '
+                BEGIN { n = ENVIRON["NSM_N"]; s = ENVIRON["NSM_S"] }
+                /^#/ || /^$/ { print; next }
+                $1 != n && $2 != s { print }
+            ' "$TARGETS_FILE"
+            printf '%s\t%s\t%s\t%s\t%s\n' "$_ut_name" "$_ut_slug" "$_ut_mode" "$_ut_ep" "$_ut_note"
+        } > "$_ut_tmp"
+        chmod 0644 "$_ut_tmp" 2>/dev/null || true
+        mv -f "$_ut_tmp" "$TARGETS_FILE"
+    }
+
+    upsert_token_atomic() {
+        _uk_slug="$1"; _uk_tok="$2"
+        _uk_tmp="${TOKENS_FILE}.tmp.$$"
+        {
+            NSM_S="$_uk_slug" awk -F'\t' '
+                BEGIN { s = ENVIRON["NSM_S"] }
+                /^#/ || /^$/ { print; next }
+                $1 != s { print }
+            ' "$TOKENS_FILE"
+            printf '%s\t%s\n' "$_uk_slug" "$_uk_tok"
+        } > "$_uk_tmp"
+        chmod 0600 "$_uk_tmp"
+        mv -f "$_uk_tmp" "$TOKENS_FILE"
+    }
+
+    delete_target_atomic() {
+        _dt_slug="$1"
+        _dt_tmp1="${TARGETS_FILE}.tmp.$$"
+        _dt_tmp2="${TOKENS_FILE}.tmp.$$"
+        NSM_S="$_dt_slug" awk -F'\t' '
+            BEGIN { s = ENVIRON["NSM_S"] }
+            /^#/ || /^$/ { print; next }
+            $2 != s { print }
+        ' "$TARGETS_FILE" > "$_dt_tmp1"
+        chmod 0644 "$_dt_tmp1" 2>/dev/null || true
+        mv -f "$_dt_tmp1" "$TARGETS_FILE"
+
+        NSM_S="$_dt_slug" awk -F'\t' '
+            BEGIN { s = ENVIRON["NSM_S"] }
+            /^#/ || /^$/ { print; next }
+            $1 != s { print }
+        ' "$TOKENS_FILE" > "$_dt_tmp2"
+        chmod 0600 "$_dt_tmp2"
+        mv -f "$_dt_tmp2" "$TOKENS_FILE"
+    }
+
+    # Append CLI targets atomically if provided
     if [ -n "$CLI_TARGETS" ]; then
         _old_ifs="$IFS"
         IFS='
@@ -4183,19 +4401,10 @@ EOF
             if [ -z "$_t_slug" ]; then _t_slug=$(slugify "$_t_name"); fi
             if [ -z "$_t_mode" ]; then _t_mode="http_push"; fi
             if [ -z "$_t_ep" ]; then _t_ep="-"; fi
-            # Remove existing entry with same slug or name before appending
-            if [ -f "$TARGETS_FILE" ]; then
-                awk -F'\t' -v n="$_t_name" -v s="$_t_slug" '
-                    /^#/ || /^$/ { print; next }
-                    $1 != n && $2 != s { print }
-                ' "$TARGETS_FILE" > "${TARGETS_FILE}.tmp" && mv -f "${TARGETS_FILE}.tmp" "$TARGETS_FILE"
-            fi
-            printf '%s\t%s\t%s\t%s\tcli\n' "$_t_name" "$_t_slug" "$_t_mode" "$_t_ep" >> "$TARGETS_FILE"
+            upsert_target_atomic "$_t_name" "$_t_slug" "$_t_mode" "$_t_ep" "cli"
             if [ "$_t_mode" = "http_push" ]; then
                 _tok=$(gen_token)
-                awk -F'\t' -v s="$_t_slug" '/^#/ || /^$/ { print; next } $1 != s { print }' "$TOKENS_FILE" > "${TOKENS_FILE}.tmp" && mv -f "${TOKENS_FILE}.tmp" "$TOKENS_FILE"
-                printf '%s\t%s\n' "$_t_slug" "$_tok" >> "$TOKENS_FILE"
-                chmod 0600 "$TOKENS_FILE"
+                upsert_token_atomic "$_t_slug" "$_tok"
             fi
         done
         IFS="$_old_ifs"
@@ -4206,7 +4415,7 @@ EOF
         while :; do
             printf '\n当前已注册网关目标 (%s):\n' "$TARGETS_FILE"
             awk -F'\t' '!/^#/ && NF>=3 { printf "  - Name=[%s]  slug=%s  mode=%s  endpoint=%s\n", $1, $2, $3, $4; c++ } END { if (!c) print "  (暂无目标)" }' "$TARGETS_FILE"
-            printf '\n目标管理操作: [a] 添加/更新目标  [d] 删除目标  [f] 完成并渲染网关路由\n'
+            printf '\n目标管理操作: [a] 添加/更新目标  [d] 删除目标  [f] 完成配置（双端热查表实时生效）\n'
             _act=$(prompt_val "选择 [a/d/f]" "f")
             case "$_act" in
                 a|A)
@@ -4221,24 +4430,20 @@ EOF
                         3) _tm="external"; _te="$TARGETS_CACHE_DIR/${_ts}.json" ;;
                         *) _tm="http_push"; _te="POST /api/v1/metrics/${_ts}"; ENABLE_PUSH_SERVER=1 ;;
                     esac
-                    awk -F'\t' -v n="$_tn" -v s="$_ts" '/^#/ || /^$/ { print; next } $1 != n && $2 != s { print }' "$TARGETS_FILE" > "${TARGETS_FILE}.tmp" && mv -f "${TARGETS_FILE}.tmp" "$TARGETS_FILE"
-                    printf '%s\t%s\t%s\t%s\tinteractive\n' "$_tn" "$_ts" "$_tm" "$_te" >> "$TARGETS_FILE"
+                    upsert_target_atomic "$_tn" "$_ts" "$_tm" "$_te" "interactive"
                     if [ "$_tm" = "http_push" ]; then
                         _tok=$(gen_token)
-                        awk -F'\t' -v s="$_ts" '/^#/ || /^$/ { print; next } $1 != s { print }' "$TOKENS_FILE" > "${TOKENS_FILE}.tmp" && mv -f "${TOKENS_FILE}.tmp" "$TOKENS_FILE"
-                        printf '%s\t%s\n' "$_ts" "$_tok" >> "$TOKENS_FILE"
-                        chmod 0600 "$TOKENS_FILE"
-                        ok "已添加 HTTP Push 目标 [$_tn] -> slug=$_ts, Bearer Token=$_tok"
+                        upsert_token_atomic "$_ts" "$_tok"
+                        ok "已添加 HTTP Push 目标 [$_tn] -> slug=$_ts, Bearer Token=$_tok（免重启实时生效）"
                     else
-                        ok "已添加目标 [$_tn] -> slug=$_ts (mode=$_tm)"
+                        ok "已添加目标 [$_tn] -> slug=$_ts (mode=$_tm，免重启实时生效)"
                     fi
                     ;;
                 d|D)
                     _del_s=$(prompt_val "输入要删除的目标 slug" "")
                     if [ -n "$_del_s" ]; then
-                        awk -F'\t' -v s="$_del_s" '/^#/ || /^$/ { print; next } $2 != s { print }' "$TARGETS_FILE" > "${TARGETS_FILE}.tmp" && mv -f "${TARGETS_FILE}.tmp" "$TARGETS_FILE"
-                        awk -F'\t' -v s="$_del_s" '/^#/ || /^$/ { print; next } $1 != s { print }' "$TOKENS_FILE" > "${TOKENS_FILE}.tmp" && mv -f "${TOKENS_FILE}.tmp" "$TOKENS_FILE"
-                        ok "已移除 slug=$_del_s"
+                        delete_target_atomic "$_del_s"
+                        ok "已移除 slug=$_del_s（免重启实时吊销）"
                     fi
                     ;;
                 f|F)
@@ -4252,7 +4457,7 @@ EOF
         fi
     fi
 
-    # Render gateway router script
+    # Install hot-lookup gateway router script (once installed, live-reads targets.tsv)
     CMD_TARGET="$BIN_DIR/neoserver_metrics"
     sh "$LIB_DIR/gateway/render_router.sh" \
         --targets "$TARGETS_FILE" \
@@ -4261,7 +4466,7 @@ EOF
         --max-age "$MAX_AGE" \
         --strict-max-age "$STRICT_MAX_AGE" \
         --log-file "$LOG_FILE"
-    ok "已生成网关路由命令: $CMD_TARGET"
+    ok "已安装双端热查表网关路由命令: $CMD_TARGET（后续增删目标无需重渲染、Push服务无需重启）"
 
     # Generate convenient helper commands for push server & ssh pull
     PUSH_RUNNER="$LIB_DIR/run-gateway-push.sh"
